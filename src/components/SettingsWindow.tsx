@@ -38,7 +38,7 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
   const [isSavedNotice, setIsSavedNotice] = useState<boolean>(false);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState<string>('1.3.2');
+  const [appVersion, setAppVersion] = useState<string>('1.3.3');
   const [isRecordingShortcut, setIsRecordingShortcut] = useState<boolean>(false);
   const [recordedKeys, setRecordedKeys] = useState<string[]>([]);
 

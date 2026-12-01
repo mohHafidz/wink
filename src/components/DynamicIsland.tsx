@@ -72,6 +72,7 @@ const INITIAL_CLIPBOARD: ClipboardEntry[] = [
 ];
 
 const CAROUSEL_STATES: LifecycleState[] = ['hover-media', 'pinned-shelf', 'pinned-clip', 'pinned-palette'];
+const SHOW_MEDIA_AUDIO_SWITCHER = false;
 
 export interface AudioDevice {
   id: string;
@@ -161,7 +162,7 @@ export const DynamicIsland: React.FC = () => {
   const [audioFeedbackNotice, setAudioFeedbackNotice] = useState<string | null>(null);
 
   const refreshAudioDevices = async () => {
-    if (!isTauriEnv) return;
+    if (!isTauriEnv || !SHOW_MEDIA_AUDIO_SWITCHER) return;
     try {
       const devices = await invoke<AudioDevice[]>('get_audio_devices');
       if (devices && devices.length > 0) {
@@ -177,11 +178,12 @@ export const DynamicIsland: React.FC = () => {
   };
 
   useEffect(() => {
+    if (!SHOW_MEDIA_AUDIO_SWITCHER) return;
     refreshAudioDevices();
   }, []);
 
   useEffect(() => {
-    if (isRadialDialOpen) {
+    if (SHOW_MEDIA_AUDIO_SWITCHER && isRadialDialOpen) {
       refreshAudioDevices();
     }
   }, [isRadialDialOpen]);
@@ -1882,29 +1884,31 @@ export const DynamicIsland: React.FC = () => {
                     </div>
 
                     {/* Right: Quick Audio Switcher Button (Compact Circular Icon) */}
-                    <div className="relative shrink-0 flex items-center">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setIsRadialDialOpen(true);
-                        }}
-                        className={`w-7 h-7 rounded-full flex items-center justify-center transition-all active:scale-90 border cursor-pointer ${
-                          isRadialDialOpen
-                            ? 'bg-teal-500/25 border-teal-500/40 text-teal-300 shadow-[0_0_12px_rgba(20,184,166,0.35)]'
-                            : 'bg-white/10 hover:bg-white/20 hover:scale-105 border-white/15 text-white/90'
-                        }`}
-                        title={`Audio Output: ${activeDevice.name} (Klik untuk membuka Diagram Audio)`}
-                      >
-                        {renderDeviceIcon(activeDevice.type, 'w-3.5 h-3.5 text-teal-400')}
-                      </button>
+                    {SHOW_MEDIA_AUDIO_SWITCHER && (
+                      <div className="relative shrink-0 flex items-center">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setIsRadialDialOpen(true);
+                          }}
+                          className={`w-7 h-7 rounded-full flex items-center justify-center transition-all active:scale-90 border cursor-pointer ${
+                            isRadialDialOpen
+                              ? 'bg-teal-500/25 border-teal-500/40 text-teal-300 shadow-[0_0_12px_rgba(20,184,166,0.35)]'
+                              : 'bg-white/10 hover:bg-white/20 hover:scale-105 border-white/15 text-white/90'
+                          }`}
+                          title={`Audio Output: ${activeDevice.name} (Klik untuk membuka Diagram Audio)`}
+                        >
+                          {renderDeviceIcon(activeDevice.type, 'w-3.5 h-3.5 text-teal-400')}
+                        </button>
 
-                      {/* Micro Toast Feedback */}
-                      {audioFeedbackNotice && (
-                        <div className="absolute -top-7 right-0 text-[10px] font-mono px-2 py-0.5 rounded-md bg-teal-500/90 text-black font-semibold shadow-md whitespace-nowrap animate-in fade-in zoom-in-95 duration-150 pointer-events-none">
-                          {audioFeedbackNotice}
-                        </div>
-                      )}
-                    </div>
+                        {/* Micro Toast Feedback */}
+                        {audioFeedbackNotice && (
+                          <div className="absolute -top-7 right-0 text-[10px] font-mono px-2 py-0.5 rounded-md bg-teal-500/90 text-black font-semibold shadow-md whitespace-nowrap animate-in fade-in zoom-in-95 duration-150 pointer-events-none">
+                            {audioFeedbackNotice}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* ROW 2: Playback Controls (Anchor Visual Utama di Tengah) */}
@@ -2339,7 +2343,7 @@ export const DynamicIsland: React.FC = () => {
             </div>
 
             {/* RADIAL PIE WHEEL OVERLAY (Backdrop Blur + Dead-Centered Diagram + Full Label) */}
-            {isRadialDialOpen && (
+            {SHOW_MEDIA_AUDIO_SWITCHER && isRadialDialOpen && (
               <div
                 className="absolute inset-0 z-50 rounded-[0px_0px_24px_24px] bg-black/92 backdrop-blur-2xl flex flex-col items-center justify-center p-2.5 animate-in fade-in zoom-in-95 duration-150 select-none shadow-2xl"
                 onClick={(e) => {
