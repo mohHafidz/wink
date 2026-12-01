@@ -38,7 +38,7 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
   const [isSavedNotice, setIsSavedNotice] = useState<boolean>(false);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState<string>('1.3.1');
+  const [appVersion, setAppVersion] = useState<string>('1.3.2');
   const [isRecordingShortcut, setIsRecordingShortcut] = useState<boolean>(false);
   const [recordedKeys, setRecordedKeys] = useState<string[]>([]);
 
@@ -205,7 +205,7 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
           </div>
 
           <div className="px-2 pt-2 border-t border-white/[0.06] text-[10px] text-white/40 flex items-center justify-between">
-            <span>v1.3.1</span>
+            <span>v{appVersion}</span>
           </div>
         </aside>
 
