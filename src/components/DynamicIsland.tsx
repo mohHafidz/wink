@@ -251,6 +251,8 @@ export const DynamicIsland: React.FC = () => {
 
   // Auto-Updater State
   const [updateObj, setUpdateObj] = useState<Update | null>(null);
+  const updateObjRef = useRef<Update | null>(null);
+  const isPlayingRef = useRef<boolean>(isPlaying);
   const [updateMeta, setUpdateMeta] = useState<{ version: string; body?: string } | null>(null);
   const [hasPendingUpdate, setHasPendingUpdate] = useState<boolean>(false);
   const [downloadProgress, setDownloadProgress] = useState<{ percent: number; currentMb: number; totalMb: number }>({
@@ -259,6 +261,18 @@ export const DynamicIsland: React.FC = () => {
     totalMb: 0,
   });
   const updateToastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
+
+  const setActiveUpdate = (nextUpdate: Update | null) => {
+    if (updateObjRef.current && updateObjRef.current !== nextUpdate) {
+      updateObjRef.current.close().catch(() => {});
+    }
+    updateObjRef.current = nextUpdate;
+    setUpdateObj(nextUpdate);
+  };
 
   const activeDevice =
     audioDevices.find((d) => d.id === activeDeviceId) || audioDevices[0] || DEFAULT_AUDIO_DEVICES[0];
@@ -320,60 +334,117 @@ export const DynamicIsland: React.FC = () => {
     };
   }, []);
 
-  // Listen for manual trigger from Settings window & Check updates on startup
+  // Listen for manual trigger from Settings window & Check updates on startup (runs once on mount)
   useEffect(() => {
     if (!isTauriEnv) return;
+    let isMounted = true;
     let unlistenSim: (() => void) | null = null;
-    listen<{ version?: string; body?: string }>('wink-trigger-update-alert', (event) => {
-      setUpdateMeta({
-        version: event.payload?.version || 'v1.2.1',
-        body: event.payload?.body || 'Sinkronisasi GSMTC & Fluid Spring Physics',
-      });
+
+    const showUpdateToast = (meta: { version: string; body?: string }, autoDismiss = true) => {
+      if (!isMounted) return;
+      setUpdateMeta(meta);
+      setHasPendingUpdate(true);
       setState('update-alert');
       if (updateToastTimerRef.current) clearTimeout(updateToastTimerRef.current);
-      updateToastTimerRef.current = window.setTimeout(() => {
-        setHasPendingUpdate(true);
-        setState((prev) => (prev === 'update-alert' ? (isPlaying ? 'ambient-active' : 'pure-idle') : prev));
-      }, 6000);
-    }).then((un) => {
-      unlistenSim = un;
-    }).catch(() => {});
+      if (autoDismiss) {
+        updateToastTimerRef.current = window.setTimeout(() => {
+          if (!isMounted) return;
+          setState((prev) =>
+            prev === 'update-alert' ? (isPlayingRef.current ? 'ambient-active' : 'pure-idle') : prev
+          );
+        }, 6000);
+      }
+    };
 
-    // Check GitHub Releases after 5 seconds of startup
-    const startupTimer = setTimeout(async () => {
+    const fetchUpdateHandle = async (fallbackMeta?: { version?: string; body?: string }) => {
       try {
         const update = await check();
-        if (update) {
-          setUpdateObj(update);
-          setUpdateMeta({
-            version: update.version,
-            body: update.body || 'Pembaruan versi terbaru Wink',
-          });
-          setState('update-alert');
-          if (updateToastTimerRef.current) clearTimeout(updateToastTimerRef.current);
-          updateToastTimerRef.current = window.setTimeout(() => {
-            setHasPendingUpdate(true);
-            setState((prev) => (prev === 'update-alert' ? (isPlaying ? 'ambient-active' : 'pure-idle') : prev));
-          }, 6000);
+        if (!isMounted) {
+          if (update) update.close().catch(() => {});
+          return;
         }
-      } catch (err) {
+        if (update) {
+          setActiveUpdate(update);
+          showUpdateToast({
+            version: update.version,
+            body: update.body || fallbackMeta?.body || 'Pembaruan versi terbaru Wink',
+          });
+        } else if (fallbackMeta?.version && updateObjRef.current) {
+          showUpdateToast({
+            version: fallbackMeta.version,
+            body: fallbackMeta.body || 'Pembaruan versi terbaru Wink',
+          });
+        }
+      } catch {
         // Silent in local/offline environment
       }
+    };
+
+    listen<{ version?: string; body?: string }>('wink-trigger-update-alert', (event) => {
+      if (updateObjRef.current && event.payload?.version === updateObjRef.current.version) {
+        showUpdateToast({
+          version: updateObjRef.current.version,
+          body: updateObjRef.current.body || event.payload?.body || 'Pembaruan versi terbaru Wink',
+        });
+      } else {
+        // Ambil handle Update asli di jendela utama agar download/install selalu valid
+        fetchUpdateHandle(event.payload);
+      }
+    }).then((un) => {
+      if (isMounted) {
+        unlistenSim = un;
+      } else {
+        un();
+      }
+    }).catch(() => {});
+
+    // Check GitHub Releases once, 5 seconds after startup
+    const startupTimer = window.setTimeout(() => {
+      fetchUpdateHandle();
     }, 5000);
 
     return () => {
+      isMounted = false;
       clearTimeout(startupTimer);
       if (updateToastTimerRef.current) clearTimeout(updateToastTimerRef.current);
       if (unlistenSim) unlistenSim();
+      if (updateObjRef.current) {
+        updateObjRef.current.close().catch(() => {});
+        updateObjRef.current = null;
+      }
     };
-  }, [isPlaying]);
+  }, []);
 
   const startDownload = async () => {
     if (updateToastTimerRef.current) clearTimeout(updateToastTimerRef.current);
+    setDownloadProgress({ percent: 0, currentMb: 0, totalMb: 0 });
     setState('update-downloading');
 
-    if (!updateObj) {
-      // In dev or simulated test: animate download
+    let activeUpdate = updateObjRef.current || updateObj;
+
+    if (!activeUpdate && isTauriEnv) {
+      // Fallback: coba ambil ulang handle Update asli dari server jika belum tersedia
+      try {
+        const fresh = await check();
+        if (fresh) {
+          setActiveUpdate(fresh);
+          activeUpdate = fresh;
+        }
+      } catch (err) {
+        console.error('Re-check update before download failed:', err);
+      }
+    }
+
+    if (!activeUpdate) {
+      if (isTauriEnv) {
+        // Di environment aplikasi desktop asli, jangan pernah jalankan simulasi palsu
+        console.error('Update handle tidak tersedia untuk diunduh.');
+        setHasPendingUpdate(true);
+        setState(isPlayingRef.current ? 'ambient-active' : 'pure-idle');
+        return;
+      }
+
+      // Hanya untuk preview non-Tauri (browser dev mode)
       let p = 15;
       const interval = setInterval(() => {
         p += 12;
@@ -396,7 +467,7 @@ export const DynamicIsland: React.FC = () => {
     try {
       let downloaded = 0;
       let total = 0;
-      await updateObj.download((event) => {
+      await activeUpdate.download((event) => {
         if (event.event === 'Started') {
           total = event.data.contentLength || 0;
         } else if (event.event === 'Progress') {
@@ -415,20 +486,23 @@ export const DynamicIsland: React.FC = () => {
     } catch (e) {
       console.error('Download update error:', e);
       setHasPendingUpdate(true);
-      setState(isPlaying ? 'ambient-active' : 'pure-idle');
+      setState(isPlayingRef.current ? 'ambient-active' : 'pure-idle');
     }
   };
 
   const applyUpdateAndRestart = async () => {
-    if (updateObj) {
+    const activeUpdate = updateObjRef.current || updateObj;
+    if (activeUpdate) {
       try {
-        await updateObj.install({ restartAfterInstall: true });
+        await activeUpdate.install({ restartAfterInstall: true });
       } catch (err) {
         console.error('Install error:', err);
+        setHasPendingUpdate(true);
+        setState(isPlayingRef.current ? 'ambient-active' : 'pure-idle');
       }
-    } else {
-      // Simulation: reset back to ambient
-      setState(isPlaying ? 'ambient-active' : 'pure-idle');
+    } else if (!isTauriEnv) {
+      // Simulation (browser preview only): reset back to ambient
+      setState(isPlayingRef.current ? 'ambient-active' : 'pure-idle');
       setHasPendingUpdate(false);
     }
   };
@@ -436,7 +510,14 @@ export const DynamicIsland: React.FC = () => {
   const dismissUpdateToast = () => {
     if (updateToastTimerRef.current) clearTimeout(updateToastTimerRef.current);
     setHasPendingUpdate(true);
-    setState(isPlaying ? 'ambient-active' : 'pure-idle');
+    setState(isPlayingRef.current ? 'ambient-active' : 'pure-idle');
+  };
+
+  const openPendingUpdateAlert = () => {
+    if (hoverDebounceRef.current) clearTimeout(hoverDebounceRef.current);
+    if (leaveTimeoutRef.current) clearTimeout(leaveTimeoutRef.current);
+    if (updateToastTimerRef.current) clearTimeout(updateToastTimerRef.current);
+    setState('update-alert');
   };
 
   // Sync monitor mode whenever settings change
@@ -1504,7 +1585,7 @@ export const DynamicIsland: React.FC = () => {
         id="islandCapsule"
         onClick={() => {
           if (hasPendingUpdate && (state === 'pure-idle' || state === 'ambient-active')) {
-            setState('update-alert');
+            openPendingUpdateAlert();
           }
         }}
         onContextMenu={(e) => {
@@ -2403,24 +2484,39 @@ export const DynamicIsland: React.FC = () => {
               className="w-full h-8 shrink-0 flex items-center justify-between px-6 pb-1 relative border-t select-none"
               style={{ borderColor: cardBorderSubtle, color: textMuted }}
             >
-              {/* Left: Previous Slide Arrow Button */}
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (slideIndex > 0) {
-                    setState(CAROUSEL_STATES[slideIndex - 1]);
-                  }
-                }}
-                disabled={slideIndex === 0}
-                className={`w-7 h-6 rounded-lg flex items-center justify-center transition-all ${
-                  slideIndex === 0
-                    ? 'opacity-20 text-white/30 cursor-default'
-                    : 'text-white/70 hover:text-white hover:bg-white/10 active:scale-90 cursor-pointer'
-                }`}
-                title="Slide Sebelumnya"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
+              {/* Left: Previous Slide Arrow Button + Pending Update Badge */}
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (slideIndex > 0) {
+                      setState(CAROUSEL_STATES[slideIndex - 1]);
+                    }
+                  }}
+                  disabled={slideIndex === 0}
+                  className={`w-7 h-6 rounded-lg flex items-center justify-center transition-all ${
+                    slideIndex === 0
+                      ? 'opacity-20 text-white/30 cursor-default'
+                      : 'text-white/70 hover:text-white hover:bg-white/10 active:scale-90 cursor-pointer'
+                  }`}
+                  title="Slide Sebelumnya"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                {hasPendingUpdate && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openPendingUpdateAlert();
+                    }}
+                    className="h-5 px-2 rounded-full bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-300 text-[10px] font-semibold flex items-center gap-1 transition active:scale-95 cursor-pointer"
+                    title={`Pembaruan ${updateMeta?.version || 'baru'} tersedia — klik untuk memperbarui`}
+                  >
+                    <Download className="w-2.5 h-2.5" />
+                    <span>Update</span>
+                  </button>
+                )}
+              </div>
 
               {/* CENTER: ROCK-SOLID CAROUSEL DOTS */}
               <div className="absolute left-1/2 -translate-x-1/2 flex items-center gap-1 z-20">

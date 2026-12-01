@@ -11,6 +11,7 @@ import {
   Pipette,
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { getVersion } from '@tauri-apps/api/app';
 import { emit } from '@tauri-apps/api/event';
 import { check } from '@tauri-apps/plugin-updater';
 import { AppSettings, DEFAULT_SETTINGS } from '../types';
@@ -37,6 +38,7 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
   const [isSavedNotice, setIsSavedNotice] = useState<boolean>(false);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState<string>('1.3.1');
   const [isRecordingShortcut, setIsRecordingShortcut] = useState<boolean>(false);
   const [recordedKeys, setRecordedKeys] = useState<string[]>([]);
 
@@ -46,13 +48,17 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
     try {
       const update = await check();
       if (update) {
-        setUpdateStatus(`Versi ${update.version} tersedia untuk dipasang!`);
+        const version = update.version;
+        const body = update.body || 'Pembaruan resmi Wink';
+        // Tutup resource Update di jendela Settings agar tidak bocor; jendela utama akan mengambil handle sendiri
+        await update.close().catch(() => {});
+        setUpdateStatus(`Versi v${version} tersedia untuk dipasang!`);
         emit('wink-trigger-update-alert', {
-          version: update.version,
-          body: update.body || 'Pembaruan resmi Wink',
+          version,
+          body,
         });
       } else {
-        setUpdateStatus('Aplikasi Anda sudah menggunakan versi terbaru (v1.3.1).');
+        setUpdateStatus(`Aplikasi Anda sudah menggunakan versi terbaru (v${appVersion}).`);
       }
     } catch {
       setUpdateStatus('Tidak dapat terhubung ke server update saat ini.');
@@ -62,6 +68,13 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
   };
 
   useEffect(() => {
+    // Ambil versi aplikasi secara dinamis dari binary Tauri
+    getVersion()
+      .then((ver) => {
+        if (ver) setAppVersion(ver);
+      })
+      .catch(() => {});
+
     // Muat konfigurasi terbaru langsung dari disk & registry Windows saat jendela pengaturan dibuka
     fetchStoredSettings().then((fresh) => {
       setSettings(fresh);
@@ -618,7 +631,7 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
                   <div>
                     <div className="text-[11px] font-mono text-white/50">Versi Terpasang</div>
                     <div className="text-sm font-bold text-white font-mono flex items-center gap-2 mt-0.5">
-                      <span>v1.3.1-stable</span>
+                      <span>v{appVersion}-stable</span>
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
                         Aktif
                       </span>
