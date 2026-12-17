@@ -179,14 +179,19 @@ export const WaveCanvas: FC<WaveCanvasProps> = ({
       }
 
       ctx.restore();
-      animIdRef.current = requestAnimationFrame(render);
+      if (isPlaying) {
+        animIdRef.current = requestAnimationFrame(render);
+      } else {
+        animIdRef.current = null;
+      }
     };
 
-    animIdRef.current = requestAnimationFrame(render);
+    render();
 
     return () => {
       if (animIdRef.current) {
         cancelAnimationFrame(animIdRef.current);
+        animIdRef.current = null;
       }
     };
   }, [width, height, isPlaying, theme]);

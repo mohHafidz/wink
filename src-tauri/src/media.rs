@@ -95,8 +95,18 @@ async fn get_active_session() -> Result<Option<GlobalSystemMediaTransportControl
     }
 
     // 2. Second priority (Fallback): If no session is currently playing, return the system default current session
-    let session = manager.GetCurrentSession().ok();
-    Ok(session)
+    // unless that session is already Closed.
+    if let Ok(session) = manager.GetCurrentSession() {
+        if let Ok(info) = session.GetPlaybackInfo() {
+            if let Ok(status) = info.PlaybackStatus() {
+                if status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed {
+                    return Ok(None);
+                }
+            }
+        }
+        return Ok(Some(session));
+    }
+    Ok(None)
 }
 
 async fn fetch_media_track_internal() -> Result<Option<MediaTrackInfo>, String> {
@@ -105,21 +115,32 @@ async fn fetch_media_track_internal() -> Result<Option<MediaTrackInfo>, String> 
         None => return Ok(None),
     };
 
-    let media_props = session
-        .TryGetMediaPropertiesAsync()
-        .map_err(|e| format!("Failed to get media props async: {:?}", e))?
-        .await
-        .map_err(|e| format!("Async get props failed: {:?}", e))?;
+    let playback_info = session.GetPlaybackInfo().ok();
+    let playback_status = playback_info
+        .as_ref()
+        .and_then(|info| info.PlaybackStatus().ok());
+
+    if playback_status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed) {
+        return Ok(None);
+    }
+
+    let is_playing = playback_status
+        .map(|status| status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+        .unwrap_or(false);
+
+    // When a media app/browser tab has just closed, TryGetMediaPropertiesAsync often fails transiently.
+    // Treat that gracefully as no active media (Ok(None)) instead of throwing an IPC error.
+    let media_props = match session.TryGetMediaPropertiesAsync() {
+        Ok(op) => match op.await {
+            Ok(props) => props,
+            Err(_) => return Ok(None),
+        },
+        Err(_) => return Ok(None),
+    };
 
     let title = media_props.Title().map(|s| s.to_string()).unwrap_or_default();
     let artist = media_props.Artist().map(|s| s.to_string()).unwrap_or_default();
     let album = media_props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
-
-    let playback_info = session.GetPlaybackInfo().ok();
-    let is_playing = playback_info
-        .and_then(|info| info.PlaybackStatus().ok())
-        .map(|status| status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-        .unwrap_or(false);
 
     let timeline = session.GetTimelineProperties().ok();
     let position = timeline

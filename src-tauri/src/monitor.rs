@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -9,8 +10,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
-    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    WINDOWPLACEMENT, SW_SHOWMAXIMIZED,
+    IsIconic, IsWindow, IsWindowVisible, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
 };
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 
@@ -34,6 +35,7 @@ static TARGET_MODE: Mutex<MonitorTargetMode> = Mutex::new(MonitorTargetMode::Aut
 static CURRENT_MONITOR_IDX: AtomicUsize = AtomicUsize::new(0);
 static FOREGROUND_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 static IS_FULLSCREEN_GAME: AtomicBool = AtomicBool::new(false);
+static LAST_MAXIMIZED_HWND: AtomicIsize = AtomicIsize::new(0);
 static CAPSULE_RECT: Mutex<(i32, i32, i32, i32)> = Mutex::new((235, 8, 130, 34));
 static SATELLITE_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 
@@ -77,51 +79,109 @@ pub fn is_point_inside_capsule(px: i32, py: i32) -> bool {
     false
 }
 
-/// Checks if a window class belongs to Windows Shell (Taskbar, Start Menu, Search, Action Center)
-fn is_windows_shell_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
+fn get_window_class_name(hwnd: windows::Win32::Foundation::HWND) -> String {
     let mut class_name = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd, &mut class_name) };
     if len > 0 {
-        let name = String::from_utf16_lossy(&class_name[..len as usize]);
-        // Common Windows Shell window classes:
-        // Shell_TrayWnd: The Taskbar
-        // Shell_SecondaryTrayWnd: Multi-monitor Taskbars
-        // Windows.UI.Core.CoreWindow: Start menu, Action Center, Cortana/Search flyouts
-        // Progman / WorkerW: Windows Desktop
-        if name == "Shell_TrayWnd"
-            || name == "Shell_SecondaryTrayWnd"
-            || name == "Windows.UI.Core.CoreWindow"
-            || name == "Progman"
-            || name == "WorkerW"
-            || name.starts_with("ApplicationFrameWindow") && name.contains("Shell")
+        String::from_utf16_lossy(&class_name[..len as usize])
+    } else {
+        String::new()
+    }
+}
+
+/// Checks if a window class belongs to the Windows Desktop itself (Progman / WorkerW).
+/// When focus returns to the Desktop (e.g. after closing a fullscreen/maximized app),
+/// Wink MUST exit stealth mode and return to normal.
+fn is_desktop_window(class_name: &str) -> bool {
+    class_name == "Progman" || class_name == "WorkerW"
+}
+
+/// Checks if a window class belongs to a temporary Windows Shell flyout/bar
+/// (Taskbar, Start Menu, Search, Action Center) — excludes Desktop (Progman / WorkerW).
+fn is_transient_shell_window(class_name: &str) -> bool {
+    class_name == "Shell_TrayWnd"
+        || class_name == "Shell_SecondaryTrayWnd"
+        || class_name == "Windows.UI.Core.CoreWindow"
+        || (class_name.starts_with("ApplicationFrameWindow") && class_name.contains("Shell"))
+}
+
+/// Checks whether a specific HWND is alive, visible, not minimized, and currently:
+/// 1) Maximized (SW_SHOWMAXIMIZED),
+/// 2) True Fullscreen (covering full monitor rect), or
+/// 3) Windows Snap / Split-Screen (side-by-side / top-snapped touching the top screen edge).
+fn is_hwnd_maximized_or_fullscreen(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
         {
+            return false;
+        }
+
+        // 1. Check Win32 standard maximized flag (SW_SHOWMAXIMIZED)
+        let mut wp = WINDOWPLACEMENT::default();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+
+        if GetWindowPlacement(hwnd, &mut wp).is_ok() && wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
             return true;
         }
+
+        // 2. Check true Fullscreen & Windows Snap Layouts (Split Screen / Side-by-Side)
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let h_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO::default();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+
+            if GetMonitorInfoW(h_monitor, &mut mi).as_bool() {
+                let mon_rect = mi.rcMonitor;
+                let work = mi.rcWork;
+
+                // 2a. True Fullscreen (HTML5 video full-screen, games, borderless full window)
+                if rect.left <= mon_rect.left
+                    && rect.top <= mon_rect.top
+                    && rect.right >= mon_rect.right
+                    && rect.bottom >= mon_rect.bottom
+                {
+                    return true;
+                }
+
+                // 2b. Windows Snap / Split Screen (Side-by-Side, 2/3-column, or Top-Quadrant Snap)
+                // Account for Windows 10/11 invisible DWM resize borders (~7-16px depending on DPI).
+                let work_w = (work.right - work.left).max(1);
+                let work_h = (work.bottom - work.top).max(1);
+                let win_w = rect.right - rect.left;
+                let win_h = rect.bottom - rect.top;
+
+                let touches_top = rect.top <= work.top + 10;
+                let touches_bottom = rect.bottom >= work.bottom - 20;
+                let touches_side = rect.left <= work.left + 16 || rect.right >= work.right - 16;
+
+                // Full-height side-by-side / column snap (e.g. Left 50% + Right 50%, or 3 columns)
+                let is_vertical_split = touches_top && touches_bottom && win_w >= work_w / 4;
+
+                // Top-half / top-quadrant snap touching top + left/right edge
+                let is_top_quadrant_snap =
+                    touches_top && touches_side && win_w >= work_w / 4 && win_h >= (work_h * 4) / 10;
+
+                if is_vertical_split || is_top_quadrant_snap {
+                    return true;
+                }
+            }
+        }
     }
+
     false
 }
 
 /// Checks if the currently active/focused Windows application is maximized OR true fullscreen (e.g. YouTube / VLC / Games)
 pub fn is_foreground_window_maximized(our_hwnd: isize) -> bool {
     unsafe {
-        let fg_hwnd = GetForegroundWindow();
-        if fg_hwnd.0.is_null() {
-            return false;
-        }
-
-        // If our island window is the foreground window, we maintain previous status
-        if fg_hwnd.0 as isize == our_hwnd {
-            return FOREGROUND_MAXIMIZED.load(Ordering::Relaxed);
-        }
-
-        // If the focused window is a temporary Windows Shell overlay (Taskbar, Start Menu flyout, Desktop),
-        // we IGNORE the focus shift and PRESERVE our previous stealth/normal status!
-        // This ensures the Island stays neatly tucked away in Stealth Micro-Pill when opening Start/Taskbar over maximized apps.
-        if is_windows_shell_window(fg_hwnd) {
-            return FOREGROUND_MAXIMIZED.load(Ordering::Relaxed);
-        }
-
-        // 0. Check D3D fullscreen game state (e.g. Valorant, Apex, CS2)
+        // 0. Always refresh D3D fullscreen game state first
         if is_d3d_game_running() {
             IS_FULLSCREEN_GAME.store(true, Ordering::Relaxed);
             FOREGROUND_MAXIMIZED.store(true, Ordering::Relaxed);
@@ -130,43 +190,49 @@ pub fn is_foreground_window_maximized(our_hwnd: isize) -> bool {
             IS_FULLSCREEN_GAME.store(false, Ordering::Relaxed);
         }
 
-        // 1. Check Win32 standard maximized flag (SW_SHOWMAXIMIZED)
-        let mut wp = WINDOWPLACEMENT::default();
-        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-
-        if GetWindowPlacement(fg_hwnd, &mut wp).is_ok() {
-            if wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
-                FOREGROUND_MAXIMIZED.store(true, Ordering::Relaxed);
-                return true;
-            }
+        let fg_hwnd = GetForegroundWindow();
+        if fg_hwnd.0.is_null() {
+            // No foreground window (e.g. right after closing an app): reset to normal
+            LAST_MAXIMIZED_HWND.store(0, Ordering::Relaxed);
+            FOREGROUND_MAXIMIZED.store(false, Ordering::Relaxed);
+            return false;
         }
 
-        // 2. Check true Fullscreen (HTML5 video full-screen, games, borderless full window)
-        // When YouTube goes fullscreen, the window is NOT technically 'maximized' by showCmd,
-        // but its window bounds cover or exceed the monitor's full rect.
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        if GetWindowRect(fg_hwnd, &mut rect).is_ok() {
-            let h_monitor = MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO::default();
-            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let class_name = get_window_class_name(fg_hwnd);
 
-            if GetMonitorInfoW(h_monitor, &mut mi).as_bool() {
-                let mon_rect = mi.rcMonitor;
-                // If window rectangle completely covers or exceeds the physical monitor bounds
-                let is_fullscreen = rect.left <= mon_rect.left
-                    && rect.top <= mon_rect.top
-                    && rect.right >= mon_rect.right
-                    && rect.bottom >= mon_rect.bottom;
+        // If focus returned to the Windows Desktop, no fullscreen/maximized app is active anymore
+        if is_desktop_window(&class_name) {
+            LAST_MAXIMIZED_HWND.store(0, Ordering::Relaxed);
+            FOREGROUND_MAXIMIZED.store(false, Ordering::Relaxed);
+            return false;
+        }
 
-                if is_fullscreen {
+        // If focus is on our island window or a temporary Shell overlay (Taskbar / Start Menu),
+        // preserve stealth ONLY if the previously tracked maximized window is still alive, visible,
+        // not minimized, and still maximized/fullscreen.
+        if fg_hwnd.0 as isize == our_hwnd || is_transient_shell_window(&class_name) {
+            let last_raw = LAST_MAXIMIZED_HWND.load(Ordering::Relaxed);
+            if last_raw != 0 {
+                let last_hwnd = windows::Win32::Foundation::HWND(last_raw as *mut c_void);
+                if is_hwnd_maximized_or_fullscreen(last_hwnd) {
                     FOREGROUND_MAXIMIZED.store(true, Ordering::Relaxed);
                     return true;
                 }
             }
+            LAST_MAXIMIZED_HWND.store(0, Ordering::Relaxed);
+            FOREGROUND_MAXIMIZED.store(false, Ordering::Relaxed);
+            return false;
         }
 
-        // 3. The foreground window is an active user application (e.g. Spotify, Notepad) and it is NOT maximized!
+        if is_hwnd_maximized_or_fullscreen(fg_hwnd) {
+            LAST_MAXIMIZED_HWND.store(fg_hwnd.0 as isize, Ordering::Relaxed);
+            FOREGROUND_MAXIMIZED.store(true, Ordering::Relaxed);
+            return true;
+        }
+
+        // The foreground window is an active user application (e.g. Spotify, Notepad) and it is NOT maximized!
         // Island naturally blooms back to Normal (Ambient / Pure-Idle)
+        LAST_MAXIMIZED_HWND.store(0, Ordering::Relaxed);
         FOREGROUND_MAXIMIZED.store(false, Ordering::Relaxed);
         false
     }

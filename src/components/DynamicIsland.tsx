@@ -234,9 +234,12 @@ export const DynamicIsland: React.FC = () => {
   const [isDragOver, setIsDragOver] = useState(false);
   const [isForegroundMax, setIsForegroundMax] = useState(false);
   const [isGameFullscreen, setIsGameFullscreen] = useState(false);
+  const isForegroundMaxRef = useRef<boolean>(false);
+  const isGameFullscreenRef = useRef<boolean>(false);
   const [isStealthPeeking, setIsStealthPeeking] = useState(false);
   const [currentVolume, setCurrentVolume] = useState<number>(64);
   const [previousNonVolumeState, setPreviousNonVolumeState] = useState<LifecycleState>('pure-idle');
+  const previousNonVolumeStateRef = useRef<LifecycleState>('pure-idle');
   const [isVolumeFading, setIsVolumeFading] = useState(false);
   const isCapsuleHoveredRef = useRef(false);
 
@@ -266,7 +269,20 @@ export const DynamicIsland: React.FC = () => {
 
   useEffect(() => {
     isPlayingRef.current = isPlaying;
+    // Self-healing guard: jangan pernah membiarkan mode ambient-active (dengan wave) tetap menyala saat media sudah berhenti
+    if (!isPlaying) {
+      setState((curr) =>
+        curr === 'ambient-active'
+          ? (isForegroundMaxRef.current || isGameFullscreenRef.current ? 'stealth-micro' : 'pure-idle')
+          : curr
+      );
+    }
   }, [isPlaying]);
+
+  useEffect(() => {
+    isForegroundMaxRef.current = isForegroundMax;
+    isGameFullscreenRef.current = isGameFullscreen;
+  }, [isForegroundMax, isGameFullscreen]);
 
   const setActiveUpdate = (nextUpdate: Update | null) => {
     if (updateObjRef.current && updateObjRef.current !== nextUpdate) {
@@ -628,6 +644,20 @@ export const DynamicIsland: React.FC = () => {
     if (!isTauriEnv) return;
     let isMounted = true;
 
+    const handleNoActiveMedia = () => {
+      setIsGsmtcActive(false);
+      setIsPlaying(false);
+      if (lastPlayingRef.current === true) {
+        stoppedSinceRef.current = Date.now();
+      }
+      lastPlayingRef.current = false;
+      setState((curr) =>
+        curr === 'ambient-active'
+          ? (isForegroundMaxRef.current || isGameFullscreenRef.current ? 'stealth-micro' : 'pure-idle')
+          : curr
+      );
+    };
+
     const pollMedia = async () => {
       try {
         const info = await invoke<MediaTrackInfo | null>('get_media_info');
@@ -687,29 +717,42 @@ export const DynamicIsland: React.FC = () => {
               if (curr === 'ambient-active' || curr === 'pure-idle') {
                 if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
                 toastTimeoutRef.current = window.setTimeout(() => {
-                  setState(isForegroundMax ? 'stealth-micro' : 'ambient-active');
+                  setState(
+                    isForegroundMaxRef.current || isGameFullscreenRef.current
+                      ? 'stealth-micro'
+                      : (isPlayingRef.current ? 'ambient-active' : 'pure-idle')
+                  );
                 }, 2500);
                 return 'transient-toast';
               }
               return curr;
             });
-          } else if (!isNowPlaying && wasPlaying === true) {
-            // Media dijeda/stop: jika di ambient, kembali ke pure-idle atau stealth
-            stoppedSinceRef.current = Date.now();
-            setState((curr) => (curr === 'ambient-active' ? (isForegroundMax ? 'stealth-micro' : 'pure-idle') : curr));
+          } else if (isNowPlaying && wasPlaying === null) {
+            // Sesi sudah memutar media saat startup
+            setState((curr) =>
+              curr === 'pure-idle'
+                ? (isForegroundMaxRef.current || isGameFullscreenRef.current ? 'stealth-micro' : 'ambient-active')
+                : curr
+            );
+          } else if (!isNowPlaying) {
+            // Media dijeda/stop: catat waktu berhenti dan pastikan ambient-active selalu kembali ke pure-idle / stealth
+            if (wasPlaying === true) {
+              stoppedSinceRef.current = Date.now();
+            }
+            setState((curr) =>
+              curr === 'ambient-active'
+                ? (isForegroundMaxRef.current || isGameFullscreenRef.current ? 'stealth-micro' : 'pure-idle')
+                : curr
+            );
           }
 
           lastGsmtcTitleRef.current = info.title;
           lastPlayingRef.current = isNowPlaying;
         } else {
-          setIsGsmtcActive(false);
-          if (lastPlayingRef.current === true) {
-            lastPlayingRef.current = false;
-            setState((curr) => (curr === 'ambient-active' ? 'pure-idle' : curr));
-          }
+          handleNoActiveMedia();
         }
       } catch (err) {
-        setIsGsmtcActive(false);
+        handleNoActiveMedia();
       }
     };
 
@@ -795,6 +838,7 @@ export const DynamicIsland: React.FC = () => {
           setIsVolumeFading(false);
           setState((curr) => {
             if (curr !== 'volume-hud') {
+              previousNonVolumeStateRef.current = curr;
               setPreviousNonVolumeState(curr);
             }
             return 'volume-hud';
@@ -808,7 +852,15 @@ export const DynamicIsland: React.FC = () => {
               setIsVolumeFading(false);
               setState((curr) => {
                 if (curr === 'volume-hud') {
-                  return previousNonVolumeState;
+                  const target = previousNonVolumeStateRef.current;
+                  // Validasi ulang state tujuan terhadap kondisi fullscreen & media terkini
+                  if (target === 'stealth-micro' && !isForegroundMaxRef.current && !isGameFullscreenRef.current) {
+                    return isPlayingRef.current ? 'ambient-active' : 'pure-idle';
+                  }
+                  if (target === 'ambient-active' && !isPlayingRef.current) {
+                    return isForegroundMaxRef.current || isGameFullscreenRef.current ? 'stealth-micro' : 'pure-idle';
+                  }
+                  return target;
                 }
                 return curr;
               });
@@ -839,7 +891,7 @@ export const DynamicIsland: React.FC = () => {
       isMounted = false;
       if (timeoutId) clearTimeout(timeoutId);
     };
-  }, [previousNonVolumeState, settings.volumeHudEnabled, settings.volumeDuration]);
+  }, [settings.volumeHudEnabled, settings.volumeDuration]);
 
   // Poll Foreground Window Maximized status (Universal Win32 Detection) (Guarded Chained Queue)
   useEffect(() => {
@@ -1194,7 +1246,11 @@ export const DynamicIsland: React.FC = () => {
         setState('transient-toast');
         if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
         toastTimeoutRef.current = window.setTimeout(() => {
-          setState(isForegroundMax ? 'stealth-micro' : 'ambient-active');
+          setState(
+            isForegroundMaxRef.current || isGameFullscreenRef.current
+              ? 'stealth-micro'
+              : (isPlayingRef.current ? 'ambient-active' : 'pure-idle')
+          );
         }, 2500);
       } else {
         setState(isForegroundMax ? 'stealth-micro' : 'ambient-active');
