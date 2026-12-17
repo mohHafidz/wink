@@ -1,33 +1,137 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Sun,
-  Moon,
-  Monitor,
   Zap,
-  Volume2,
-  Power,
+  Monitor,
+  Settings2,
   Check,
   RotateCw,
-  Pipette,
   Download,
+  Search,
+  Minus,
+  X,
+  Volume2,
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getVersion } from '@tauri-apps/api/app';
 import { emit } from '@tauri-apps/api/event';
 import { check, Update } from '@tauri-apps/plugin-updater';
-import { AppSettings, DEFAULT_SETTINGS } from '../types';
+import { AppSettings, DEFAULT_SETTINGS, ThemeMode } from '../types';
 import { getStoredSettings, fetchStoredSettings, saveStoredSettings } from '../settingsStore';
+import { WinkGlyph } from './WinkGlyph';
+import { WaveCanvas } from './WaveCanvas';
 
-type SettingsTab = 'tampilan' | 'perilaku' | 'audio' | 'monitor' | 'sistem' | 'pembaruan';
+type SettingsTab = 'tampilan' | 'perilaku' | 'audio' | 'sistem';
 
-const SETTINGS_TABS: { id: SettingsTab; label: string; icon: React.FC<{ className?: string }> }[] = [
-  { id: 'tampilan', label: 'Tampilan & Tema', icon: Sun },
-  { id: 'perilaku', label: 'Perilaku Pintar', icon: Zap },
-  { id: 'audio', label: 'Audio & Volume', icon: Volume2 },
-  { id: 'monitor', label: 'Multi-Monitor', icon: Monitor },
-  { id: 'sistem', label: 'Sistem & Startup', icon: Power },
-  { id: 'pembaruan', label: 'Pembaruan', icon: RotateCw },
+interface NavTabDef {
+  id: SettingsTab;
+  label: string;
+  keywords: string;
+  icon: React.FC<{ className?: string }>;
+}
+
+const SETTINGS_TABS: NavTabDef[] = [
+  {
+    id: 'tampilan',
+    label: 'Tampilan',
+    keywords: 'tema gelap terang sistem animasi spring offset jarak notch',
+    icon: Sun,
+  },
+  {
+    id: 'perilaku',
+    label: 'Perilaku & Pintasan',
+    keywords: 'stealth fullscreen split screen edge wake media lagu color picker shortcut eyedropper hotkey',
+    icon: Zap,
+  },
+  {
+    id: 'audio',
+    label: 'Audio & Layar',
+    keywords: 'volume hud durasi slider monitor multi-monitor layar eksternal kursor fixed auto',
+    icon: Monitor,
+  },
+  {
+    id: 'sistem',
+    label: 'Sistem & Pembaruan',
+    keywords: 'update pembaruan versi github startup windows boot login reset default',
+    icon: Settings2,
+  },
 ];
+
+const SHORTCUT_PRESETS = ['Ctrl+Shift+C', 'Alt+C', 'Ctrl+Alt+C', 'Ctrl+Shift+X'] as const;
+
+const ANIM_OPTIONS: { value: AppSettings['animDuration']; label: string }[] = [
+  { value: '450ms', label: 'Cepat' },
+  { value: '580ms', label: 'Seimbang' },
+  { value: '750ms', label: 'Halus' },
+];
+
+// --- Reusable High-Craft Primitives ---
+
+interface ToggleSwitchProps {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  ariaLabel: string;
+}
+
+const ToggleSwitch: React.FC<ToggleSwitchProps> = ({ checked, onChange, ariaLabel }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    aria-label={ariaLabel}
+    onClick={() => onChange(!checked)}
+    className="relative inline-flex h-[20px] w-[36px] shrink-0 items-center rounded-full transition-colors duration-150 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 active:scale-[0.96]"
+    style={{ background: checked ? 'var(--w-accent)' : 'var(--w-toggle-off)' }}
+  >
+    <span
+      className="inline-block h-[16px] w-[16px] rounded-full bg-white shadow-sm transition-transform duration-150"
+      style={{ transform: checked ? 'translateX(18px)' : 'translateX(2px)' }}
+    />
+  </button>
+);
+
+interface SettingGroupProps {
+  label: string;
+  children: React.ReactNode;
+}
+
+const SettingGroup: React.FC<SettingGroupProps> = ({ label, children }) => (
+  <div className="space-y-2">
+    <div className="text-xs font-medium" style={{ color: 'var(--w-text-secondary)' }}>
+      {label}
+    </div>
+    <div
+      className="rounded-xl overflow-hidden"
+      style={{ background: 'var(--w-surface)', border: '1px solid var(--w-border)' }}
+    >
+      {children}
+    </div>
+  </div>
+);
+
+const RowDivider: React.FC = () => (
+  <div className="mx-4 h-[1px]" style={{ background: 'var(--w-divider)' }} />
+);
+
+interface SettingRowProps {
+  title: string;
+  description: string;
+  control: React.ReactNode;
+}
+
+const SettingRow: React.FC<SettingRowProps> = ({ title, description, control }) => (
+  <div className="px-4 py-2.5 flex items-center justify-between gap-4">
+    <div className="min-w-0">
+      <div className="text-[13px] font-medium" style={{ color: 'var(--w-text)' }}>
+        {title}
+      </div>
+      <div className="text-xs mt-0.5" style={{ color: 'var(--w-text-secondary)' }}>
+        {description}
+      </div>
+    </div>
+    <div className="shrink-0">{control}</div>
+  </div>
+);
 
 interface SettingsProps {
   onClose?: () => void;
@@ -35,22 +139,254 @@ interface SettingsProps {
 
 export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>('tampilan');
+  const [searchQuery, setSearchQuery] = useState<string>('');
   const [settings, setSettings] = useState<AppSettings>(() => getStoredSettings());
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : true
+  );
   const [isSavedNotice, setIsSavedNotice] = useState<boolean>(false);
+  const savedTimerRef = useRef<number | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Interactive preview states
+  const [isWinking, setIsWinking] = useState<boolean>(false);
+  const [isNotchExpanded, setIsNotchExpanded] = useState<boolean>(false);
+  const notchDemoTimerRef = useRef<number | null>(null);
+  const [isHudPreviewVisible, setIsHudPreviewVisible] = useState<boolean>(false);
+  const hudPreviewTimerRef = useRef<number | null>(null);
+  const [confirmReset, setConfirmReset] = useState<boolean>(false);
+
+  // Hotkey recorder state
+  const [isRecordingShortcut, setIsRecordingShortcut] = useState<boolean>(false);
+  const [recordedKeys, setRecordedKeys] = useState<string[]>([]);
+
+  // Updater state
+  const [appVersion, setAppVersion] = useState<string>('1.4.0');
   const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<{ version: string; body: string } | null>(null);
   const availableUpdateRef = useRef<Update | null>(null);
   const [isInstallingUpdate, setIsInstallingUpdate] = useState<boolean>(false);
-  const [downloadProgress, setDownloadProgress] = useState<{ percent: number; currentMb: number; totalMb: number }>({
-    percent: 0,
-    currentMb: 0,
-    totalMb: 0,
+  const [downloadProgress, setDownloadProgress] = useState<{
+    percent: number;
+    currentMb: number;
+    totalMb: number;
+  }>({ percent: 0, currentMb: 0, totalMb: 0 });
+
+  // Live clock for miniature notch preview
+  const [currentTime, setCurrentTime] = useState<string>(() => {
+    const now = new Date();
+    return `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
   });
-  const [appVersion, setAppVersion] = useState<string>('1.3.5');
-  const [isRecordingShortcut, setIsRecordingShortcut] = useState<boolean>(false);
-  const [recordedKeys, setRecordedKeys] = useState<string[]>([]);
+
+  const resolvedTheme: ThemeMode =
+    settings.themeMode === 'system' ? (systemPrefersDark ? 'dark' : 'light') : settings.themeMode;
+  const isDarkWindow = resolvedTheme === 'dark';
+
+  // --- Effects ---
+
+  useEffect(() => {
+    const updateClock = () => {
+      const now = new Date();
+      setCurrentTime(
+        `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`
+      );
+    };
+    const clockInterval = window.setInterval(updateClock, 15000);
+    return () => clearInterval(clockInterval);
+  }, []);
+
+  useEffect(() => {
+    const winkInterval = window.setInterval(() => {
+      setIsWinking(true);
+      window.setTimeout(() => setIsWinking(false), 700);
+    }, 7000);
+    return () => clearInterval(winkInterval);
+  }, []);
+
+  useEffect(() => {
+    getVersion()
+      .then((ver) => {
+        if (ver) setAppVersion(ver);
+      })
+      .catch(() => {});
+
+    fetchStoredSettings().then((fresh) => {
+      setSettings(fresh);
+    });
+
+    const handleStorage = () => {
+      setSettings(getStoredSettings());
+    };
+    window.addEventListener('storage', handleStorage);
+
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const handlePref = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mediaQuery.addEventListener('change', handlePref);
+
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+      mediaQuery.removeEventListener('change', handlePref);
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+      if (notchDemoTimerRef.current) clearTimeout(notchDemoTimerRef.current);
+      if (hudPreviewTimerRef.current) clearTimeout(hudPreviewTimerRef.current);
+      if (availableUpdateRef.current) {
+        availableUpdateRef.current.close().catch(() => {});
+        availableUpdateRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleClose = async () => {
+    try {
+      const win = getCurrentWindow();
+      await win.hide();
+    } catch {
+      if (onClose) onClose();
+    }
+  };
+
+  const handleMinimize = async () => {
+    try {
+      const win = getCurrentWindow();
+      await win.minimize();
+    } catch {
+      // Ignore outside Tauri
+    }
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'f')) {
+        if (!isRecordingShortcut) {
+          e.preventDefault();
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }
+        return;
+      }
+      if (e.key === 'Escape' && !isRecordingShortcut) {
+        if (searchQuery) {
+          setSearchQuery('');
+        } else {
+          handleClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isRecordingShortcut, searchQuery]);
+
+  // Hotkey Recorder Effect
+  useEffect(() => {
+    if (!isRecordingShortcut) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === 'Escape') {
+        setIsRecordingShortcut(false);
+        setRecordedKeys([]);
+        return;
+      }
+
+      const parts: string[] = [];
+      if (e.ctrlKey) parts.push('Ctrl');
+      if (e.shiftKey) parts.push('Shift');
+      if (e.altKey) parts.push('Alt');
+      if (e.metaKey) parts.push('Win');
+
+      const rawKey = e.key.toUpperCase();
+      if (!['CONTROL', 'SHIFT', 'ALT', 'META'].includes(rawKey)) {
+        let cleanKey = rawKey;
+        if (e.code.startsWith('Key')) cleanKey = e.code.replace('Key', '');
+        else if (e.code.startsWith('Digit')) cleanKey = e.code.replace('Digit', '');
+        else if (rawKey === ' ') cleanKey = 'Space';
+
+        if (parts.length === 0 && !cleanKey.startsWith('F')) {
+          parts.push('Ctrl');
+        }
+
+        parts.push(cleanKey);
+        updateSetting('colorPickerShortcut', parts.join('+'));
+        setIsRecordingShortcut(false);
+        setRecordedKeys([]);
+      } else {
+        setRecordedKeys(parts);
+      }
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      const parts: string[] = [];
+      if (e.ctrlKey) parts.push('Ctrl');
+      if (e.shiftKey) parts.push('Shift');
+      if (e.altKey) parts.push('Alt');
+      if (e.metaKey) parts.push('Win');
+      setRecordedKeys(parts);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+    };
+  }, [isRecordingShortcut]);
+
+  // --- Handlers ---
+
+  const showSavedFlash = () => {
+    setIsSavedNotice(true);
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    savedTimerRef.current = window.setTimeout(() => setIsSavedNotice(false), 1200);
+  };
+
+  const updateSetting = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
+    setSettings((prev) => {
+      const updated = { ...prev, [key]: value };
+      saveStoredSettings(updated);
+      return updated;
+    });
+    showSavedFlash();
+  };
+
+  const handleSearchChange = (val: string) => {
+    setSearchQuery(val);
+    const q = val.trim().toLowerCase();
+    if (q) {
+      const match = SETTINGS_TABS.find(
+        (t) => t.label.toLowerCase().includes(q) || t.keywords.includes(q)
+      );
+      if (match && match.id !== activeTab) {
+        setActiveTab(match.id);
+      }
+    }
+  };
+
+  const triggerNotchDemo = () => {
+    if (notchDemoTimerRef.current) clearTimeout(notchDemoTimerRef.current);
+    setIsNotchExpanded((prev) => {
+      const next = !prev;
+      if (next) {
+        notchDemoTimerRef.current = window.setTimeout(() => {
+          setIsNotchExpanded(false);
+        }, 1800);
+      }
+      return next;
+    });
+  };
+
+  const triggerHudPreview = () => {
+    if (hudPreviewTimerRef.current) clearTimeout(hudPreviewTimerRef.current);
+    setIsHudPreviewVisible(true);
+    hudPreviewTimerRef.current = window.setTimeout(() => {
+      setIsHudPreviewVisible(false);
+    }, settings.volumeDuration);
+  };
 
   const handleCheckUpdate = async () => {
     if (isCheckingUpdate || isInstallingUpdate) return;
@@ -67,11 +403,9 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
       if (update) {
         const version = update.version;
         const body = update.body || 'Pembaruan resmi Wink';
-        // Simpan handle Update asli langsung di jendela Pengaturan agar dapat langsung diunduh & dipasang
         availableUpdateRef.current = update;
         setAvailableUpdate({ version, body });
         setUpdateStatus(`Pembaruan v${version} tersedia dan siap dipasang.`);
-        // Sinkronkan badge update di kapsul utama tanpa harus mengganggu fokus jendela Pengaturan
         emit('wink-trigger-update-alert', {
           version,
           body,
@@ -139,359 +473,506 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
     }
   };
 
-  useEffect(() => {
-    return () => {
-      if (availableUpdateRef.current) {
-        availableUpdateRef.current.close().catch(() => {});
-        availableUpdateRef.current = null;
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    // Ambil versi aplikasi secara dinamis dari binary Tauri
-    getVersion()
-      .then((ver) => {
-        if (ver) setAppVersion(ver);
-      })
-      .catch(() => {});
-
-    // Muat konfigurasi terbaru langsung dari disk & registry Windows saat jendela pengaturan dibuka
-    fetchStoredSettings().then((fresh) => {
-      setSettings(fresh);
-    });
-
-    // Sync if storage updated externally
-    const handleStorage = () => {
-      setSettings(getStoredSettings());
-    };
-    window.addEventListener('storage', handleStorage);
-    return () => window.removeEventListener('storage', handleStorage);
-  }, []);
-
-  const handleClose = async () => {
-    try {
-      const win = getCurrentWindow();
-      await win.hide();
-    } catch {
-      if (onClose) onClose();
-    }
-  };
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isRecordingShortcut) {
-        handleClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isRecordingShortcut]);
-
-  // Hotkey Recorder Effect
-  useEffect(() => {
-    if (!isRecordingShortcut) return;
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-
-      if (e.key === 'Escape') {
-        setIsRecordingShortcut(false);
-        setRecordedKeys([]);
-        return;
-      }
-
-      const parts: string[] = [];
-      if (e.ctrlKey) parts.push('Ctrl');
-      if (e.shiftKey) parts.push('Shift');
-      if (e.altKey) parts.push('Alt');
-      if (e.metaKey) parts.push('Win');
-
-      const rawKey = e.key.toUpperCase();
-      if (!['CONTROL', 'SHIFT', 'ALT', 'META'].includes(rawKey)) {
-        let cleanKey = rawKey;
-        if (e.code.startsWith('Key')) cleanKey = e.code.replace('Key', '');
-        else if (e.code.startsWith('Digit')) cleanKey = e.code.replace('Digit', '');
-        else if (rawKey === ' ') cleanKey = 'Space';
-
-        // Ensure at least one modifier key is used, or allow function keys F1-F12
-        if (parts.length === 0 && !cleanKey.startsWith('F')) {
-          parts.push('Ctrl');
-        }
-
-        parts.push(cleanKey);
-        const finalShortcut = parts.join('+');
-        updateSetting('colorPickerShortcut', finalShortcut);
-        setIsRecordingShortcut(false);
-        setRecordedKeys([]);
-      } else {
-        setRecordedKeys(parts);
-      }
-    };
-
-    const handleKeyUp = (e: KeyboardEvent) => {
-      const parts: string[] = [];
-      if (e.ctrlKey) parts.push('Ctrl');
-      if (e.shiftKey) parts.push('Shift');
-      if (e.altKey) parts.push('Alt');
-      if (e.metaKey) parts.push('Win');
-      setRecordedKeys(parts);
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
-    };
-  }, [isRecordingShortcut]);
-
-  const showSavedFlash = () => {
-    setIsSavedNotice(true);
-    setTimeout(() => setIsSavedNotice(false), 1200);
-  };
-
-  const updateSetting = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-    setSettings((prev) => {
-      const updated = { ...prev, [key]: value };
-      saveStoredSettings(updated);
-      return updated;
-    });
+  const handleResetDefaults = () => {
+    const defaults = { ...DEFAULT_SETTINGS };
+    setSettings(defaults);
+    saveStoredSettings(defaults);
+    setConfirmReset(false);
     showSavedFlash();
   };
 
+  const shortcutKeys = (settings.colorPickerShortcut || 'Ctrl+Shift+C').split('+');
+
   return (
-    <div className="w-full h-screen bg-[#1c1d22] text-[#f3f4f6] flex select-none overflow-hidden font-sans">
-      {/* Sidebar Nav */}
-      <aside className="w-48 bg-black/20 border-r border-white/[0.06] p-2.5 flex flex-col justify-between">
-          <div className="space-y-1">
-            <div className="text-[10px] font-semibold text-white/40 uppercase tracking-wider px-2 py-1">Kategori</div>
-            {SETTINGS_TABS.map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`w-full text-left px-2.5 py-2 rounded-lg text-xs font-medium flex items-center gap-2.5 transition ${
-                    isActive ? 'bg-white/10 text-teal-300' : 'text-white/60 hover:text-white hover:bg-white/[0.04]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
+    <div
+      className={`${
+        isDarkWindow ? 'wink-settings-dark' : 'wink-settings-light'
+      } w-screen h-screen flex flex-col select-none overflow-hidden transition-colors duration-150`}
+      style={{
+        background: 'var(--w-bg)',
+        color: 'var(--w-text)',
+        border: '1px solid var(--w-border-strong)',
+      }}
+    >
+      {/* CUSTOM NATIVE-CRAFT TITLEBAR (38px, draggable) */}
+      <header
+        data-tauri-drag-region
+        className="h-[38px] shrink-0 px-3.5 flex items-center justify-between"
+        style={{ background: 'var(--w-sidebar)', borderBottom: '1px solid var(--w-border)' }}
+      >
+        <div data-tauri-drag-region className="flex items-center gap-2.5 pointer-events-none">
+          <WinkGlyph width={26} height={11} color={isDarkWindow ? '#f4f5f7' : '#111318'} />
+          <span className="text-xs font-semibold tracking-tight" style={{ color: 'var(--w-text)' }}>
+            Pengaturan Wink
+          </span>
+          <span className="text-xs font-mono tnum" style={{ color: 'var(--w-text-tertiary)' }}>
+            v{appVersion}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {/* Saved Confirmation Pill */}
+          <div
+            aria-live="polite"
+            className={`pointer-events-none transition-opacity duration-150 flex items-center gap-1 text-xs px-2 py-0.5 rounded-full font-medium ${
+              isSavedNotice ? 'opacity-100' : 'opacity-0'
+            }`}
+            style={{
+              background: 'rgba(52, 211, 153, 0.12)',
+              color: 'var(--w-ok)',
+              border: '1px solid rgba(52, 211, 153, 0.25)',
+            }}
+          >
+            <Check className="w-3 h-3" />
+            <span>Tersimpan</span>
           </div>
 
-          <div className="px-2 pt-2 border-t border-white/[0.06] text-[10px] text-white/40 flex items-center justify-between">
-            <span>v{appVersion}</span>
+          {/* Window Controls */}
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={handleMinimize}
+              title="Perkecil"
+              aria-label="Perkecil jendela"
+              className="w-7 h-6 rounded flex items-center justify-center transition-colors duration-150 cursor-pointer hover:bg-black/10 dark:hover:bg-white/10"
+              style={{ color: 'var(--w-text-secondary)' }}
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleClose}
+              title="Tutup (Esc)"
+              aria-label="Tutup jendela pengaturan"
+              className="w-7 h-6 rounded flex items-center justify-center transition-colors duration-150 cursor-pointer hover:bg-red-500/20 hover:text-red-400"
+              style={{ color: 'var(--w-text-secondary)' }}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* MAIN SPLIT WORKSPACE */}
+      <div className="flex flex-1 min-h-0">
+        {/* LEFT SIDEBAR (204px) */}
+        <aside
+          className="w-[204px] shrink-0 p-2.5 flex flex-col justify-between"
+          style={{ background: 'var(--w-sidebar)', borderRight: '1px solid var(--w-border)' }}
+        >
+          <div className="space-y-3">
+            {/* Quick Search */}
+            <div className="relative">
+              <Search
+                className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                style={{ color: 'var(--w-text-tertiary)' }}
+              />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => handleSearchChange(e.target.value)}
+                placeholder="Cari pengaturan..."
+                aria-label="Cari pengaturan"
+                className="w-full h-8 pl-8 pr-2.5 rounded-lg text-xs outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-blue-500"
+                style={{
+                  background: 'var(--w-surface)',
+                  border: '1px solid var(--w-border)',
+                  color: 'var(--w-text)',
+                }}
+              />
+            </div>
+
+            {/* 4 Focused Categories */}
+            <nav className="space-y-0.5" aria-label="Kategori Pengaturan">
+              {SETTINGS_TABS.map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                const q = searchQuery.trim().toLowerCase();
+                const isSearchMatch =
+                  Boolean(q) && (tab.label.toLowerCase().includes(q) || tab.keywords.includes(q));
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(tab.id);
+                      setConfirmReset(false);
+                      setIsRecordingShortcut(false);
+                    }}
+                    className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[13px] transition-all duration-150 cursor-pointer active:scale-[0.985] focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                    style={{
+                      background: isActive ? 'var(--w-surface)' : 'transparent',
+                      color: isActive ? 'var(--w-text)' : 'var(--w-text-secondary)',
+                      fontWeight: isActive ? 600 : 500,
+                      boxShadow: isActive
+                        ? '0 1px 2px rgba(0,0,0,0.14), inset 0 0 0 1px var(--w-border)'
+                        : 'none',
+                    }}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className="inline-flex shrink-0"
+                        style={{ color: isActive ? 'var(--w-accent)' : 'var(--w-text-tertiary)' }}
+                      >
+                        <Icon className="w-4 h-4" />
+                      </span>
+                      <span className="truncate">{tab.label}</span>
+                    </span>
+                    {tab.id === 'sistem' && availableUpdate ? (
+                      <span className="w-2 h-2 rounded-full bg-blue-500 shrink-0" />
+                    ) : isSearchMatch ? (
+                      <span className="w-1.5 h-1.5 rounded-full bg-blue-400 shrink-0" />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          {/* Sidebar Footer */}
+          <div
+            className="pt-2.5 px-2 flex items-center justify-between text-xs"
+            style={{ borderTop: '1px solid var(--w-divider)', color: 'var(--w-text-tertiary)' }}
+          >
+            <div className="flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--w-ok)' }} />
+              <span>Notch Aktif</span>
+            </div>
+            <kbd
+              className="font-mono px-1.5 py-0.5 rounded text-[11px]"
+              style={{
+                background: 'var(--w-surface)',
+                border: '1px solid var(--w-border)',
+                color: 'var(--w-text-secondary)',
+              }}
+            >
+              Esc
+            </kbd>
           </div>
         </aside>
 
-        {/* Content Canvas */}
-        <main className="flex-1 p-5 overflow-y-auto space-y-4 relative">
-          {isSavedNotice && (
-            <div className="fixed top-3 right-5 z-50 flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-teal-500/20 text-teal-300 border border-teal-500/30 backdrop-blur-md font-medium animate-in fade-in duration-200 shadow-lg">
-              <Check className="w-3.5 h-3.5" />
-              <span>Tersimpan</span>
-            </div>
-          )}
-          {/* TAB 1: TAMPILAN */}
+        {/* RIGHT CONTENT PANE */}
+        <main className="flex-1 overflow-y-auto wink-scroll px-6 py-5">
+          {/* ============================================================== */}
+          {/* TAB 1: TAMPILAN                                                */}
+          {/* ============================================================== */}
           {activeTab === 'tampilan' && (
-            <div className="space-y-4">
+            <div className="space-y-5">
               <div>
-                <h2 className="text-sm font-semibold text-white/95">Tampilan & Tema</h2>
-                <p className="text-xs text-white/50 mt-0.5">Atur skema visual kaca (Mica glass) dan kecepatan gerak animasi pegas.</p>
+                <h2 className="text-[15px] font-semibold tracking-tight" style={{ color: 'var(--w-text)' }}>
+                  Tampilan
+                </h2>
+                <p className="text-xs mt-0.5" style={{ color: 'var(--w-text-secondary)' }}>
+                  Sesuaikan permukaan kapsul, kurva animasi, dan jarak terhadap tepi atas layar.
+                </p>
               </div>
 
-              {/* Tema Antarmuka */}
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 space-y-2.5">
-                <div className="text-xs font-semibold text-white/90">Tema Antarmuka</div>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    onClick={() => updateSetting('themeMode', 'dark')}
-                    className={`flex items-center gap-2 p-2 rounded-lg border text-left transition ${
-                      settings.themeMode === 'dark' ? 'bg-teal-500/15 border-teal-500/40 text-teal-300' : 'bg-white/[0.02] border-white/[0.06] text-white/70 hover:bg-white/[0.04]'
-                    }`}
-                  >
-                    <Moon className="w-4 h-4 shrink-0" />
-                    <div className="text-xs">
-                      <div className="font-semibold">Gelap</div>
-                      <div className="text-[10px] opacity-60">Obsidian Glass</div>
-                    </div>
-                  </button>
-
-                  <button
-                    onClick={() => updateSetting('themeMode', 'light')}
-                    className={`flex items-center gap-2 p-2 rounded-lg border text-left transition ${
-                      settings.themeMode === 'light' ? 'bg-teal-500/15 border-teal-500/40 text-teal-300' : 'bg-white/[0.02] border-white/[0.06] text-white/70 hover:bg-white/[0.04]'
-                    }`}
-                  >
-                    <Sun className="w-4 h-4 shrink-0" />
-                    <div className="text-xs">
-                      <div className="font-semibold">Terang</div>
-                      <div className="text-[10px] opacity-60">Slate Ink</div>
-                    </div>
-                  </button>
-
-                  <button
-                    onClick={() => updateSetting('themeMode', 'system')}
-                    className={`flex items-center gap-2 p-2 rounded-lg border text-left transition ${
-                      settings.themeMode === 'system' ? 'bg-teal-500/15 border-teal-500/40 text-teal-300' : 'bg-white/[0.02] border-white/[0.06] text-white/70 hover:bg-white/[0.04]'
-                    }`}
-                  >
-                    <Monitor className="w-4 h-4 shrink-0" />
-                    <div className="text-xs">
-                      <div className="font-semibold">Sistem</div>
-                      <div className="text-[10px] opacity-60">Auto Windows</div>
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              {/* Kecepatan Animasi */}
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 space-y-2.5">
-                <div className="text-xs font-semibold text-white/90">Kelenturan Animasi (HIG Spring Physics)</div>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => updateSetting('animDuration', '450ms')}
-                    className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-medium border transition ${
-                      settings.animDuration === '450ms' ? 'bg-teal-500/20 border-teal-500/40 text-teal-300 font-semibold' : 'bg-white/[0.03] border-white/[0.06] text-white/70 hover:bg-white/[0.06]'
-                    }`}
-                  >
-                    Snappy (450ms)
-                  </button>
-                  <button
-                    onClick={() => updateSetting('animDuration', '580ms')}
-                    className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-medium border transition ${
-                      settings.animDuration === '580ms' ? 'bg-teal-500/20 border-teal-500/40 text-teal-300 font-semibold' : 'bg-white/[0.03] border-white/[0.06] text-white/70 hover:bg-white/[0.06]'
-                    }`}
-                  >
-                    Graceful (580ms)
-                  </button>
-                  <button
-                    onClick={() => updateSetting('animDuration', '750ms')}
-                    className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-medium border transition ${
-                      settings.animDuration === '750ms' ? 'bg-teal-500/20 border-teal-500/40 text-teal-300 font-semibold' : 'bg-white/[0.03] border-white/[0.06] text-white/70 hover:bg-white/[0.06]'
-                    }`}
-                  >
-                    Extra Soft (750ms)
-                  </button>
-                </div>
-              </div>
-
-              {/* Vertical Offset */}
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 flex items-center justify-between">
-                <div>
-                  <div className="text-xs font-semibold text-white/90">Jarak Vertikal Desktop (Offset)</div>
-                  <div className="text-[11px] text-white/50">Jarak mengambang di desktop normal (0px = menempel atas).</div>
-                </div>
-                <div className="flex items-center gap-3">
-                  <input
-                    type="range"
-                    min="0"
-                    max="20"
-                    value={settings.verticalOffset}
-                    onChange={(e) => updateSetting('verticalOffset', Number(e.target.value))}
-                    className="w-24 accent-teal-400 cursor-pointer"
+              {/* LIVE INTERACTIVE NOTCH STAGE (Clean, no footer bar) */}
+              <div
+                className="rounded-xl overflow-hidden"
+                style={{ background: 'var(--w-stage-bg)', border: '1px solid var(--w-border)' }}
+              >
+                <div className="h-[96px] relative wink-stage-grid flex justify-center items-start overflow-hidden">
+                  <div
+                    className="absolute top-0 inset-x-0 h-[1px]"
+                    style={{ background: 'var(--w-border-strong)' }}
                   />
-                  <span className="text-xs font-mono font-bold text-teal-300 w-8 text-right">{settings.verticalOffset}px</span>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={triggerNotchDemo}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        triggerNotchDemo();
+                      }
+                    }}
+                    title="Klik kapsul untuk menguji animasi"
+                    className="flex items-center justify-between px-3 overflow-hidden cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                    style={{
+                      marginTop: `${settings.verticalOffset}px`,
+                      width: `${isNotchExpanded ? 264 : 204}px`,
+                      height: `${isNotchExpanded ? 54 : 34}px`,
+                      borderRadius: settings.verticalOffset === 0 ? '0 0 18px 18px' : '18px',
+                      background: isDarkWindow ? '#0e1013' : '#ffffff',
+                      color: isDarkWindow ? '#ffffff' : '#1c1f26',
+                      border: `1px solid ${
+                        isDarkWindow ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.14)'
+                      }`,
+                      boxShadow: '0 10px 28px rgba(0,0,0,0.38)',
+                      transition: `all ${settings.animDuration} cubic-bezier(0.16, 1, 0.3, 1)`,
+                    }}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {isNotchExpanded ? (
+                        <>
+                          <div
+                            className="w-7 h-7 rounded-full shrink-0 flex items-center justify-center text-[11px] font-bold text-white"
+                            style={{ background: 'linear-gradient(135deg, #5B7FE0, #3E9E72)' }}
+                          >
+                            M
+                          </div>
+                          <div className="min-w-0 leading-tight">
+                            <div className="text-[11px] font-semibold truncate">Midnight City</div>
+                            <div className="text-[10px] opacity-60 truncate">M83 · Sedang Diputar</div>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <WinkGlyph
+                            width={22}
+                            height={10}
+                            color={isDarkWindow ? '#ffffff' : '#1c1f26'}
+                            isWinking={isWinking}
+                          />
+                          <span className="text-xs font-semibold font-mono tnum">{currentTime}</span>
+                        </>
+                      )}
+                    </div>
+                    <WaveCanvas
+                      width={isNotchExpanded ? 48 : 52}
+                      height={18}
+                      isPlaying={true}
+                      theme={resolvedTheme}
+                    />
+                  </div>
                 </div>
               </div>
+
+              {/* THEME VISUAL SWATCHES */}
+              <div className="space-y-2">
+                <div className="text-xs font-medium" style={{ color: 'var(--w-text-secondary)' }}>
+                  Tema Antarmuka
+                </div>
+                <div className="grid grid-cols-3 gap-2.5">
+                  {(
+                    [
+                      {
+                        id: 'dark',
+                        title: 'Gelap',
+                        desc: 'Obsidian',
+                        bg: '#111214',
+                        bar: '#181a1f',
+                        glyphColor: '#ffffff',
+                      },
+                      {
+                        id: 'light',
+                        title: 'Terang',
+                        desc: 'Alabaster',
+                        bg: '#eef1f6',
+                        bar: '#ffffff',
+                        glyphColor: '#1c1f26',
+                      },
+                      {
+                        id: 'system',
+                        title: 'Sistem',
+                        desc: 'Auto Windows',
+                        bg: 'linear-gradient(135deg, #111214 50%, #eef1f6 50%)',
+                        bar: '#181a1f',
+                        glyphColor: '#ffffff',
+                      },
+                    ] as const
+                  ).map((t) => {
+                    const selected = settings.themeMode === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => updateSetting('themeMode', t.id)}
+                        className="p-2.5 rounded-xl text-left transition-all duration-150 cursor-pointer active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                        style={{
+                          background: 'var(--w-surface)',
+                          border: `1.5px solid ${selected ? 'var(--w-accent)' : 'var(--w-border)'}`,
+                        }}
+                      >
+                        <div
+                          className="h-11 rounded-lg mb-2 flex items-start justify-center pt-1.5 overflow-hidden"
+                          style={{ background: t.bg, border: '1px solid var(--w-border)' }}
+                        >
+                          <div
+                            className="px-2 h-4 rounded-full flex items-center justify-center gap-1.5"
+                            style={{
+                              background: t.bar,
+                              boxShadow: '0 2px 6px rgba(0,0,0,0.25)',
+                              border: '1px solid rgba(128,128,128,0.2)',
+                            }}
+                          >
+                            <WinkGlyph width={14} height={6} color={t.glyphColor} />
+                            <span
+                              className="w-4 h-[2px] rounded-full"
+                              style={{
+                                background: 'linear-gradient(90deg, #A8C4FF, #A0DFBD, #FDE2A7)',
+                              }}
+                            />
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <div className="text-xs font-semibold" style={{ color: 'var(--w-text)' }}>
+                              {t.title}
+                            </div>
+                            <div className="text-[11px]" style={{ color: 'var(--w-text-tertiary)' }}>
+                              {t.desc}
+                            </div>
+                          </div>
+                          <span
+                            className="w-3.5 h-3.5 rounded-full flex items-center justify-center"
+                            style={{
+                              border: `1.5px solid ${
+                                selected ? 'var(--w-accent)' : 'var(--w-border-strong)'
+                              }`,
+                              background: selected ? 'var(--w-accent)' : 'transparent',
+                            }}
+                          >
+                            {selected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* GROUPED MOTION & POSITION */}
+              <SettingGroup label="Gerakan & Posisi">
+                <SettingRow
+                  title="Kelenturan Animasi"
+                  description="Kecepatan transisi buka-tutup kapsul"
+                  control={
+                    <div
+                      className="inline-flex p-0.5 rounded-lg"
+                      style={{ background: 'var(--w-pill-bg)', border: '1px solid var(--w-border)' }}
+                    >
+                      {ANIM_OPTIONS.map((opt) => {
+                        const active = settings.animDuration === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => updateSetting('animDuration', opt.value)}
+                            className="px-2.5 py-1 rounded-md text-xs font-medium transition-all duration-150 cursor-pointer"
+                            style={{
+                              background: active ? 'var(--w-pill-active)' : 'transparent',
+                              color: active ? 'var(--w-text)' : 'var(--w-text-secondary)',
+                              boxShadow: active ? '0 1px 2px rgba(0,0,0,0.16)' : 'none',
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  }
+                />
+                <RowDivider />
+                <SettingRow
+                  title="Jarak Vertikal Desktop"
+                  description="0 px menempel langsung di tepi atas layar"
+                  control={
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={0}
+                        max={20}
+                        value={settings.verticalOffset}
+                        onChange={(e) => updateSetting('verticalOffset', Number(e.target.value))}
+                        aria-label="Jarak Vertikal Desktop"
+                        className="wink-range w-28"
+                      />
+                      <span
+                        className="text-xs font-mono font-semibold tnum w-10 text-right"
+                        style={{ color: 'var(--w-text)' }}
+                      >
+                        {settings.verticalOffset} px
+                      </span>
+                    </div>
+                  }
+                />
+              </SettingGroup>
             </div>
           )}
 
-          {/* TAB 2: PERILAKU */}
+          {/* ============================================================== */}
+          {/* TAB 2: PERILAKU & PINTASAN                                     */}
+          {/* ============================================================== */}
           {activeTab === 'perilaku' && (
             <div className="space-y-4">
               <div>
-                <h2 className="text-sm font-semibold text-white/95">Perilaku Pintar</h2>
-                <p className="text-xs text-white/50 mt-0.5">Adaptasi cerdas terhadap jendela penuh, tab browser, dan kursor.</p>
+                <h2 className="text-[15px] font-semibold tracking-tight" style={{ color: 'var(--w-text)' }}>
+                  Perilaku &amp; Pintasan
+                </h2>
+                <p className="text-xs mt-0.5" style={{ color: 'var(--w-text-secondary)' }}>
+                  Atur respons kapsul terhadap layar penuh, split screen, dan pintasan global.
+                </p>
               </div>
 
-              {/* Toggle Auto Stealth */}
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 flex items-center justify-between">
-                <div className="pr-4">
-                  <div className="text-xs font-semibold text-white/90">Auto-Stealth saat Aplikasi Layar Penuh (Maximized)</div>
-                  <div className="text-[11px] text-white/50 mt-0.5">
-                    Wink menyusut menjadi strip mikro agar tab browser tidak terhalang.
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.autoStealth}
-                  onChange={(e) => updateSetting('autoStealth', e.target.checked)}
-                  className="w-4 h-4 accent-teal-400 cursor-pointer"
+              <SettingGroup label="Adaptasi Layar & Media">
+                <SettingRow
+                  title="Auto-Stealth di Layar Penuh & Split Screen"
+                  description="Menyusut menjadi strip mikro saat aplikasi dimaksimalkan atau di-snap kiri/kanan."
+                  control={
+                    <ToggleSwitch
+                      checked={settings.autoStealth}
+                      onChange={(v) => updateSetting('autoStealth', v)}
+                      ariaLabel="Auto-Stealth di Layar Penuh dan Split Screen"
+                    />
+                  }
                 />
-              </div>
-
-              {/* Toggle Edge Wake */}
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 flex items-center justify-between">
-                <div className="pr-4">
-                  <div className="text-xs font-semibold text-white/90">Gesture Sentuh Tepi Atas (Edge-Proximity Wake)</div>
-                  <div className="text-[11px] text-white/50 mt-0.5">
-                    Sentuhkan kursor ke garis paling atas layar untuk langsung membuka Action Menu.
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.edgeWake}
-                  onChange={(e) => updateSetting('edgeWake', e.target.checked)}
-                  className="w-4 h-4 accent-teal-400 cursor-pointer"
+                <RowDivider />
+                <SettingRow
+                  title="Bangunkan dari Tepi Atas (Edge Wake)"
+                  description="Arahkan kursor ke garis paling atas layar untuk memunculkan menu kontrol."
+                  control={
+                    <ToggleSwitch
+                      checked={settings.edgeWake}
+                      onChange={(v) => updateSetting('edgeWake', v)}
+                      ariaLabel="Bangunkan dari Tepi Atas"
+                    />
+                  }
                 />
-              </div>
-
-              {/* Toggle In-Place Song Switch */}
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 flex items-center justify-between">
-                <div className="pr-4">
-                  <div className="text-xs font-semibold text-white/90">Ganti Lagu Tenang (In-Place Track Switch)</div>
-                  <div className="text-[11px] text-white/50 mt-0.5">
-                    Ganti lagu tanpa memunculkan banner toast yang melompat tiba-tiba.
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.inPlaceTrack}
-                  onChange={(e) => updateSetting('inPlaceTrack', e.target.checked)}
-                  className="w-4 h-4 accent-teal-400 cursor-pointer"
+                <RowDivider />
+                <SettingRow
+                  title="Ganti Lagu Tenang (In-Place)"
+                  description="Perbarui judul lagu tanpa memunculkan banner toast saat berpindah trek."
+                  control={
+                    <ToggleSwitch
+                      checked={settings.inPlaceTrack}
+                      onChange={(v) => updateSetting('inPlaceTrack', v)}
+                      ariaLabel="Ganti Lagu Tenang"
+                    />
+                  }
                 />
-              </div>
+              </SettingGroup>
 
-              {/* Pintasan Cepat Color Picker (Eyedropper) */}
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="pr-4">
-                    <div className="text-xs font-semibold text-white/90 flex items-center gap-1.5">
-                      <Pipette className="w-3.5 h-3.5 text-purple-400" />
-                      <span>Pintasan Cepat Color Picker (Eyedropper)</span>
-                    </div>
-                    <div className="text-[11px] text-white/50 mt-0.5">
-                      Aktifkan shortcut keyboard untuk langsung mengambil warna dari layar ke palet.
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.colorPickerShortcutEnabled}
-                    onChange={(e) => updateSetting('colorPickerShortcutEnabled', e.target.checked)}
-                    className="w-4 h-4 accent-purple-400 cursor-pointer"
-                  />
-                </div>
+              <SettingGroup label="Color Picker (Eyedropper)">
+                <SettingRow
+                  title="Aktifkan Pintasan Global"
+                  description="Ambil warna piksel dari mana saja di layar langsung ke palet Wink."
+                  control={
+                    <ToggleSwitch
+                      checked={settings.colorPickerShortcutEnabled}
+                      onChange={(v) => updateSetting('colorPickerShortcutEnabled', v)}
+                      ariaLabel="Aktifkan Pintasan Color Picker"
+                    />
+                  }
+                />
 
                 {settings.colorPickerShortcutEnabled && (
-                  <div className="pt-2.5 border-t border-white/[0.06] flex flex-col gap-2.5">
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <div className="text-xs font-medium text-white/80">Kombinasi Tombol Pintasan</div>
-                        <div className="text-[10px] text-white/40 mt-0.5">
+                  <>
+                    <RowDivider />
+                    <div className="px-4 py-3 flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium" style={{ color: 'var(--w-text)' }}>
+                          Kombinasi Tombol
+                        </div>
+                        <div className="text-xs mt-0.5" style={{ color: 'var(--w-text-secondary)' }}>
                           {isRecordingShortcut
-                            ? 'Tekan tombol di keyboard Anda sekarang...'
-                            : 'Klik tombol di kanan untuk merekam shortcut baru'}
+                            ? 'Tekan kombinasi tombol di keyboard atau Esc untuk batal'
+                            : 'Klik keycap untuk merekam pintasan baru'}
                         </div>
                       </div>
 
-                      {/* Hotkey Keycap Recorder Pill */}
                       {!isRecordingShortcut ? (
                         <button
                           type="button"
@@ -499,38 +980,61 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
                             setIsRecordingShortcut(true);
                             setRecordedKeys([]);
                           }}
-                          className="group flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/40 hover:bg-black/60 border border-white/10 hover:border-purple-400/50 transition cursor-pointer shadow-inner active:scale-95"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-all duration-150 cursor-pointer active:scale-[0.97] shrink-0"
+                          style={{
+                            background: 'var(--w-bg)',
+                            border: '1px solid var(--w-border-strong)',
+                          }}
                           title="Klik untuk merekam kombinasi tombol baru"
                         >
-                          {(settings.colorPickerShortcut || 'Ctrl+Shift+C').split('+').map((k, i, arr) => (
+                          {shortcutKeys.map((k, i) => (
                             <React.Fragment key={`${k}-${i}`}>
-                              <kbd className="px-2 py-0.5 rounded bg-white/10 group-hover:bg-purple-500/20 border border-white/15 group-hover:border-purple-400/40 text-[11px] font-mono font-semibold text-white/90 group-hover:text-purple-300 shadow-sm transition">
+                              <kbd
+                                className="px-2 py-0.5 rounded text-xs font-mono font-semibold"
+                                style={{
+                                  background: 'var(--w-keycap-bg)',
+                                  color: 'var(--w-text)',
+                                  border: '1px solid var(--w-border)',
+                                  boxShadow: 'var(--w-keycap-shadow)',
+                                }}
+                              >
                                 {k}
                               </kbd>
-                              {i < arr.length - 1 && (
-                                <span className="text-[10px] text-white/30">+</span>
+                              {i < shortcutKeys.length - 1 && (
+                                <span className="text-xs" style={{ color: 'var(--w-text-tertiary)' }}>
+                                  +
+                                </span>
                               )}
                             </React.Fragment>
                           ))}
-                          <span className="ml-1 text-[10px] font-medium text-white/40 group-hover:text-purple-400">
-                            Ubah
-                          </span>
                         </button>
                       ) : (
-                        <div className="flex items-center gap-2">
-                          <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-500/15 border border-purple-400/60 ring-2 ring-purple-500/30 animate-pulse">
-                            {recordedKeys.length > 0 ? (
-                              recordedKeys.map((k, i) => (
-                                <React.Fragment key={`${k}-${i}`}>
-                                  <kbd className="px-2 py-0.5 rounded bg-purple-500/30 border border-purple-400/60 text-[11px] font-mono font-semibold text-purple-200 shadow-sm">
-                                    {k}
-                                  </kbd>
-                                  <span className="text-[10px] text-purple-300">+</span>
-                                </React.Fragment>
-                              ))
-                            ) : null}
-                            <span className="text-[11px] font-mono text-purple-200">
-                              {recordedKeys.length > 0 ? 'Tekan tombol...' : 'Tekan tombol kombinasi...'}
+                        <div className="flex items-center gap-2 shrink-0">
+                          <div
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg"
+                            style={{
+                              background: 'rgba(59, 130, 246, 0.14)',
+                              border: '1px solid var(--w-accent)',
+                            }}
+                          >
+                            {recordedKeys.map((k, i) => (
+                              <React.Fragment key={`${k}-${i}`}>
+                                <kbd
+                                  className="px-1.5 py-0.5 rounded text-xs font-mono font-semibold"
+                                  style={{ background: 'var(--w-accent)', color: '#ffffff' }}
+                                >
+                                  {k}
+                                </kbd>
+                                <span className="text-xs" style={{ color: 'var(--w-accent)' }}>
+                                  +
+                                </span>
+                              </React.Fragment>
+                            ))}
+                            <span
+                              className="text-xs font-mono font-medium"
+                              style={{ color: 'var(--w-accent)' }}
+                            >
+                              {recordedKeys.length > 0 ? 'Tombol...' : 'Merekam...'}
                             </span>
                           </div>
                           <button
@@ -539,212 +1043,382 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
                               setIsRecordingShortcut(false);
                               setRecordedKeys([]);
                             }}
-                            className="text-[10px] text-white/50 hover:text-white px-2 py-1 rounded hover:bg-white/10 transition cursor-pointer"
+                            className="px-2 py-1 rounded-md text-xs cursor-pointer"
+                            style={{
+                              background: 'var(--w-pill-bg)',
+                              color: 'var(--w-text-secondary)',
+                            }}
                           >
-                            Batal (Esc)
+                            Batal
                           </button>
                         </div>
                       )}
                     </div>
 
-                    {/* Quick Presets */}
-                    <div className="flex items-center gap-1.5 pt-1">
-                      <span className="text-[10px] text-white/40">Preset Cepat:</span>
-                      {['Ctrl+Shift+C', 'Alt+C', 'Ctrl+Alt+C', 'Ctrl+Shift+X'].map((preset) => (
-                        <button
-                          key={preset}
-                          type="button"
-                          onClick={() => updateSetting('colorPickerShortcut', preset)}
-                          className={`text-[10px] font-mono px-2 py-0.5 rounded-md border transition cursor-pointer ${
-                            settings.colorPickerShortcut === preset
-                              ? 'bg-purple-500/25 border-purple-400/60 text-purple-200 shadow-[0_0_8px_rgba(168,85,247,0.3)]'
-                              : 'bg-white/[0.03] border-white/10 text-white/60 hover:text-white hover:bg-white/10'
-                          }`}
-                        >
-                          {preset}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* TAB 3: AUDIO */}
-          {activeTab === 'audio' && (
-            <div className="space-y-4">
-              <div>
-                <h2 className="text-sm font-semibold text-white/95">Audio & Indikator Volume</h2>
-                <p className="text-xs text-white/50 mt-0.5">Konfigurasi HUD volume dinamis saat tombol volume ditekan.</p>
-              </div>
-
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 flex items-center justify-between">
-                <div className="pr-4">
-                  <div className="text-xs font-semibold text-white/90">Indikator Volume di Wink (Volume HUD)</div>
-                  <div className="text-[11px] text-white/50 mt-0.5">
-                    Menampilkan slider horizontal ramping (210x36px) saat volume fisik keyboard ditekan.
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.volumeHudEnabled}
-                  onChange={(e) => updateSetting('volumeHudEnabled', e.target.checked)}
-                  className="w-4 h-4 accent-teal-400 cursor-pointer"
-                />
-              </div>
-
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 flex items-center justify-between">
-                <div>
-                  <div className="text-xs font-semibold text-white/90">Durasi Tampil Volume HUD</div>
-                  <div className="text-[11px] text-white/50">Waktu sebelum bar volume menyusut kembali.</div>
-                </div>
-                <div className="flex items-center gap-3">
-                  <input
-                    type="range"
-                    min="800"
-                    max="3000"
-                    step="100"
-                    value={settings.volumeDuration}
-                    onChange={(e) => updateSetting('volumeDuration', Number(e.target.value))}
-                    className="w-24 accent-teal-400 cursor-pointer"
-                  />
-                  <span className="text-xs font-mono font-bold text-teal-300 w-12 text-right">{(settings.volumeDuration / 1000).toFixed(1)}s</span>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* TAB 4: MONITOR */}
-          {activeTab === 'monitor' && (
-            <div className="space-y-4">
-              <div>
-                <h2 className="text-sm font-semibold text-white/95">Multi-Monitor (Layar Eksternal)</h2>
-                <p className="text-xs text-white/50 mt-0.5">Pengaturan docking posisi Wink pada layar tambahan atau proyektor.</p>
-              </div>
-
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 space-y-2.5">
-                <div className="text-xs font-semibold text-white/90">Mode Penempatan Layar</div>
-                <div className="space-y-2">
-                  <label
-                    onClick={() => updateSetting('monitorPlacement', 'auto')}
-                    className={`flex items-center gap-3 p-2.5 rounded-lg border cursor-pointer transition ${
-                      settings.monitorPlacement === 'auto' ? 'bg-teal-500/15 border-teal-500/40 text-teal-300' : 'bg-white/[0.02] border-white/[0.06] text-white/70 hover:bg-white/[0.04]'
-                    }`}
-                  >
-                    <input type="radio" checked={settings.monitorPlacement === 'auto'} onChange={() => {}} className="accent-teal-400" />
-                    <div className="text-xs">
-                      <div className="font-semibold text-white">Auto: Ikuti Kursor Mouse (Rekomendasi)</div>
-                      <div className="text-[10px] text-white/50">Wink otomatis meluncur ke layar tempat kursor aktif bekerja.</div>
-                    </div>
-                  </label>
-
-                  <label
-                    onClick={() => updateSetting('monitorPlacement', 'fixed')}
-                    className={`flex items-center gap-3 p-2.5 rounded-lg border cursor-pointer transition ${
-                      settings.monitorPlacement === 'fixed' ? 'bg-teal-500/15 border-teal-500/40 text-teal-300' : 'bg-white/[0.02] border-white/[0.06] text-white/70 hover:bg-white/[0.04]'
-                    }`}
-                  >
-                    <input type="radio" checked={settings.monitorPlacement === 'fixed'} onChange={() => {}} className="accent-teal-400" />
-                    <div className="text-xs">
-                      <div className="font-semibold text-white">Terkunci di Layar Utama (Fixed)</div>
-                      <div className="text-[10px] text-white/50">Hanya tampil di monitor utama sistem.</div>
-                    </div>
-                  </label>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* TAB 5: SISTEM */}
-          {activeTab === 'sistem' && (
-            <div className="space-y-4">
-              <div>
-                <h2 className="text-sm font-semibold text-white/95">Sistem & Startup</h2>
-                <p className="text-xs text-white/50 mt-0.5">Konfigurasi boot Windows dan pemeliharaan riwayat penyimpanan.</p>
-              </div>
-
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 flex items-center justify-between">
-                <div className="pr-4">
-                  <div className="text-xs font-semibold text-white/90">Buka Otomatis saat Windows Menyala (Run on Startup)</div>
-                  <div className="text-[11px] text-white/50 mt-0.5">
-                    Wink langsung siap dan standby begitu Anda login ke Windows.
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.autoStart}
-                  onChange={(e) => updateSetting('autoStart', e.target.checked)}
-                  className="w-4 h-4 accent-teal-400 cursor-pointer"
-                />
-              </div>
-
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-3.5 flex items-center justify-between">
-                <div>
-                  <div className="text-xs font-semibold text-white/90">Kembalikan ke Pengaturan Default</div>
-                  <div className="text-[11px] text-white/50">Reset seluruh konfigurasi ke nilai bawaan pabrik.</div>
-                </div>
-                <button
-                  onClick={() => {
-                    setSettings({ ...DEFAULT_SETTINGS });
-                    saveStoredSettings({ ...DEFAULT_SETTINGS });
-                    showSavedFlash();
-                  }}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-500/15 text-rose-300 border border-rose-500/25 hover:bg-rose-500/25 transition active:scale-[0.98]"
-                >
-                  Reset Default
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* TAB 6: PEMBARUAN */}
-          {activeTab === 'pembaruan' && (
-            <div className="space-y-4">
-              <div>
-                <h2 className="text-sm font-semibold text-white/95">Pembaruan Aplikasi</h2>
-                <p className="text-xs text-white/50">Kelola versi Wink dan sinkronisasi rilis otomatis via GitHub.</p>
-              </div>
-
-              {/* Status Card */}
-              <div className="bg-white/[0.04] border border-white/[0.06] rounded-xl p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="text-[11px] font-mono text-white/50">Versi Terpasang</div>
-                    <div className="text-sm font-bold text-white font-mono flex items-center gap-2 mt-0.5">
-                      <span>v{appVersion}-stable</span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                        Aktif
+                    <RowDivider />
+                    <div className="px-4 py-2.5 flex items-center justify-between gap-3">
+                      <span className="text-xs" style={{ color: 'var(--w-text-tertiary)' }}>
+                        Preset Cepat
                       </span>
+                      <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                        {SHORTCUT_PRESETS.map((preset) => {
+                          const active = settings.colorPickerShortcut === preset;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => {
+                                setIsRecordingShortcut(false);
+                                setRecordedKeys([]);
+                                updateSetting('colorPickerShortcut', preset);
+                              }}
+                              className="px-2 py-1 rounded-md text-xs font-mono transition-all duration-150 cursor-pointer"
+                              style={{
+                                background: active ? 'var(--w-accent)' : 'var(--w-pill-bg)',
+                                color: active ? '#ffffff' : 'var(--w-text-secondary)',
+                              }}
+                            >
+                              {preset}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </SettingGroup>
+            </div>
+          )}
+
+          {/* ============================================================== */}
+          {/* TAB 3: AUDIO & LAYAR                                           */}
+          {/* ============================================================== */}
+          {activeTab === 'audio' && (
+            <div className="space-y-5">
+              <div>
+                <h2 className="text-[15px] font-semibold tracking-tight" style={{ color: 'var(--w-text)' }}>
+                  Audio &amp; Layar
+                </h2>
+                <p className="text-xs mt-0.5" style={{ color: 'var(--w-text-secondary)' }}>
+                  Konfigurasi indikator volume dinamis dan penempatan pada setup multi-monitor.
+                </p>
+              </div>
+
+              <SettingGroup label="Indikator Volume HUD">
+                <SettingRow
+                  title="Tampilkan Volume HUD di Wink"
+                  description="Munculkan bar volume ramping saat tombol volume fisik ditekan."
+                  control={
+                    <ToggleSwitch
+                      checked={settings.volumeHudEnabled}
+                      onChange={(v) => updateSetting('volumeHudEnabled', v)}
+                      ariaLabel="Tampilkan Volume HUD di Wink"
+                    />
+                  }
+                />
+
+                {settings.volumeHudEnabled && (
+                  <>
+                    <RowDivider />
+                    <SettingRow
+                      title="Durasi Tampil"
+                      description="Waktu sebelum indikator menyusut kembali"
+                      control={
+                        <div className="flex items-center gap-3">
+                          <input
+                            type="range"
+                            min={800}
+                            max={3000}
+                            step={100}
+                            value={settings.volumeDuration}
+                            onChange={(e) => updateSetting('volumeDuration', Number(e.target.value))}
+                            aria-label="Durasi Tampil Volume HUD"
+                            className="wink-range w-24"
+                          />
+                          <span
+                            className="text-xs font-mono font-semibold tnum w-9 text-right"
+                            style={{ color: 'var(--w-text)' }}
+                          >
+                            {(settings.volumeDuration / 1000).toFixed(1)}s
+                          </span>
+                          <button
+                            type="button"
+                            onClick={triggerHudPreview}
+                            className="px-2.5 py-1 rounded-md text-xs font-medium transition-all duration-150 cursor-pointer active:scale-[0.97]"
+                            style={{
+                              background: 'var(--w-pill-bg)',
+                              color: 'var(--w-text)',
+                              border: '1px solid var(--w-border)',
+                            }}
+                          >
+                            Uji HUD
+                          </button>
+                        </div>
+                      }
+                    />
+
+                    {isHudPreviewVisible && (
+                      <>
+                        <RowDivider />
+                        <div
+                          className="px-4 py-3 flex justify-center"
+                          style={{ background: 'var(--w-stage-bg)' }}
+                        >
+                          <div
+                            className="w-[210px] h-[34px] rounded-full px-3 flex items-center gap-2.5"
+                            style={{
+                              background: isDarkWindow ? '#0e1013' : '#ffffff',
+                              border: `1px solid ${
+                                isDarkWindow ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.14)'
+                              }`,
+                              color: isDarkWindow ? '#f4f5f7' : '#111318',
+                            }}
+                          >
+                            <Volume2
+                              className="w-3.5 h-3.5 shrink-0"
+                              style={{ color: 'var(--w-accent)' }}
+                            />
+                            <div
+                              className="flex-1 h-1.5 rounded-full overflow-hidden"
+                              style={{ background: 'var(--w-pill-bg)' }}
+                            >
+                              <div
+                                className="h-full w-[68%] rounded-full"
+                                style={{ background: 'var(--w-accent)' }}
+                              />
+                            </div>
+                            <span className="text-xs font-mono font-semibold tnum">68%</span>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </>
+                )}
+              </SettingGroup>
+
+              {/* MULTI-MONITOR VISUAL PICKER */}
+              <div className="space-y-2">
+                <div className="text-xs font-medium" style={{ color: 'var(--w-text-secondary)' }}>
+                  Penempatan Multi-Monitor
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  {(
+                    [
+                      {
+                        id: 'auto',
+                        title: 'Ikuti Kursor (Auto)',
+                        desc: 'Berpindah otomatis ke layar tempat kursor aktif.',
+                      },
+                      {
+                        id: 'fixed',
+                        title: 'Layar Utama (Fixed)',
+                        desc: 'Selalu terkunci di monitor utama sistem.',
+                      },
+                    ] as const
+                  ).map((m) => {
+                    const selected = settings.monitorPlacement === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => updateSetting('monitorPlacement', m.id)}
+                        className="p-3.5 rounded-xl text-left transition-all duration-150 cursor-pointer active:scale-[0.985] space-y-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                        style={{
+                          background: 'var(--w-surface)',
+                          border: `1.5px solid ${selected ? 'var(--w-accent)' : 'var(--w-border)'}`,
+                        }}
+                      >
+                        <div
+                          className="h-16 rounded-lg flex items-center justify-center"
+                          style={{
+                            background: 'var(--w-stage-bg)',
+                            border: '1px solid var(--w-divider)',
+                          }}
+                        >
+                          {m.id === 'auto' ? (
+                            <div className="flex items-end gap-2">
+                              <div
+                                className="w-16 h-11 rounded border flex flex-col items-center pt-1 opacity-55"
+                                style={{
+                                  borderColor: 'var(--w-border-strong)',
+                                  background: 'var(--w-bg)',
+                                }}
+                              >
+                                <div
+                                  className="w-4 h-1 rounded-full"
+                                  style={{ background: 'var(--w-text-tertiary)' }}
+                                />
+                              </div>
+                              <div
+                                className="w-20 h-12 rounded border-2 flex flex-col items-center justify-between py-1"
+                                style={{
+                                  borderColor: 'var(--w-accent)',
+                                  background: 'var(--w-bg)',
+                                }}
+                              >
+                                <div
+                                  className="w-7 h-1.5 rounded-full"
+                                  style={{ background: 'var(--w-accent)' }}
+                                />
+                                <span
+                                  className="text-[10px] font-mono"
+                                  style={{ color: 'var(--w-accent)' }}
+                                >
+                                  Aktif
+                                </span>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex items-end gap-2">
+                              <div
+                                className="w-20 h-12 rounded border-2 flex flex-col items-center justify-between py-1"
+                                style={{
+                                  borderColor: 'var(--w-accent)',
+                                  background: 'var(--w-bg)',
+                                }}
+                              >
+                                <div
+                                  className="w-7 h-1.5 rounded-full"
+                                  style={{ background: 'var(--w-accent)' }}
+                                />
+                                <span
+                                  className="text-[10px] font-mono"
+                                  style={{ color: 'var(--w-text-secondary)' }}
+                                >
+                                  Utama
+                                </span>
+                              </div>
+                              <div
+                                className="w-16 h-11 rounded border opacity-45"
+                                style={{
+                                  borderColor: 'var(--w-border-strong)',
+                                  background: 'var(--w-bg)',
+                                }}
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-[13px] font-semibold" style={{ color: 'var(--w-text)' }}>
+                              {m.title}
+                            </div>
+                            <div className="text-xs mt-0.5" style={{ color: 'var(--w-text-secondary)' }}>
+                              {m.desc}
+                            </div>
+                          </div>
+                          <span
+                            className="w-4 h-4 mt-0.5 rounded-full shrink-0 flex items-center justify-center"
+                            style={{
+                              border: `1.5px solid ${
+                                selected ? 'var(--w-accent)' : 'var(--w-border-strong)'
+                              }`,
+                              background: selected ? 'var(--w-accent)' : 'transparent',
+                            }}
+                          >
+                            {selected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ============================================================== */}
+          {/* TAB 4: SISTEM & PEMBARUAN                                      */}
+          {/* ============================================================== */}
+          {activeTab === 'sistem' && (
+            <div className="space-y-5">
+              <div>
+                <h2 className="text-[15px] font-semibold tracking-tight" style={{ color: 'var(--w-text)' }}>
+                  Sistem &amp; Pembaruan
+                </h2>
+                <p className="text-xs mt-0.5" style={{ color: 'var(--w-text-secondary)' }}>
+                  Kelola pembaruan rilis GitHub, startup Windows, dan pemulihan konfigurasi.
+                </p>
+              </div>
+
+              {/* HERO UPDATE CARD */}
+              <div
+                className="rounded-xl p-4 space-y-3"
+                style={{ background: 'var(--w-surface)', border: '1px solid var(--w-border)' }}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+                      style={{
+                        background: 'var(--w-stage-bg)',
+                        border: '1px solid var(--w-border)',
+                      }}
+                    >
+                      <WinkGlyph width={26} height={11} color={isDarkWindow ? '#f4f5f7' : '#111318'} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold font-mono tnum" style={{ color: 'var(--w-text)' }}>
+                          Wink v{appVersion}
+                        </span>
+                        <span
+                          className="text-[11px] font-medium px-2 py-0.5 rounded-full"
+                          style={{
+                            background: 'rgba(52, 211, 153, 0.12)',
+                            color: 'var(--w-ok)',
+                            border: '1px solid rgba(52, 211, 153, 0.25)',
+                          }}
+                        >
+                          Stabil
+                        </span>
+                      </div>
+                      <div className="text-xs mt-0.5" style={{ color: 'var(--w-text-secondary)' }}>
+                        Cek otomatis tiap 30 menit · Verifikasi Minisign SHA-256
+                      </div>
                     </div>
                   </div>
 
                   <button
+                    type="button"
                     onClick={handleCheckUpdate}
                     disabled={isCheckingUpdate || isInstallingUpdate}
-                    className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-white font-medium text-xs transition flex items-center gap-1.5 active:scale-95 disabled:opacity-50"
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 cursor-pointer active:scale-[0.97] disabled:opacity-50 shrink-0 flex items-center gap-1.5"
+                    style={{
+                      background: 'var(--w-pill-bg)',
+                      color: 'var(--w-text)',
+                      border: '1px solid var(--w-border-strong)',
+                    }}
                   >
                     <RotateCw className={`w-3.5 h-3.5 ${isCheckingUpdate ? 'animate-spin' : ''}`} />
-                    <span>{isCheckingUpdate ? 'Memeriksa...' : 'Periksa Sekarang'}</span>
+                    <span>{isCheckingUpdate ? 'Memeriksa...' : 'Periksa Pembaruan'}</span>
                   </button>
                 </div>
 
                 {availableUpdate && (
-                  <div className="bg-cyan-500/10 border border-cyan-500/25 rounded-lg p-3 space-y-2.5">
+                  <div
+                    className="p-3 rounded-lg space-y-2.5"
+                    style={{
+                      background: 'rgba(59, 130, 246, 0.10)',
+                      border: '1px solid rgba(59, 130, 246, 0.28)',
+                    }}
+                  >
                     <div className="flex items-center justify-between gap-3">
                       <div className="min-w-0">
-                        <div className="text-xs font-bold text-cyan-200 flex items-center gap-1.5">
-                          <span>Wink v{availableUpdate.version} Tersedia</span>
+                        <div className="text-xs font-semibold" style={{ color: 'var(--w-text)' }}>
+                          Wink v{availableUpdate.version} Tersedia
                         </div>
-                        <div className="text-[11px] text-white/65 truncate mt-0.5">
+                        <div className="text-xs mt-0.5 truncate" style={{ color: 'var(--w-text-secondary)' }}>
                           {availableUpdate.body}
                         </div>
                       </div>
 
                       <button
+                        type="button"
                         onClick={handleInstallUpdateFromSettings}
                         disabled={isInstallingUpdate}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-black font-semibold text-xs transition flex items-center gap-1.5 active:scale-95 shrink-0 disabled:opacity-60"
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 transition-colors duration-150 cursor-pointer shrink-0 active:scale-[0.97] disabled:opacity-60 flex items-center gap-1.5"
                       >
                         {isInstallingUpdate ? (
                           <RotateCw className="w-3.5 h-3.5 animate-spin" />
@@ -757,19 +1431,29 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
 
                     {isInstallingUpdate && (
                       <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[11px] font-mono text-cyan-300">
-                          <span>{downloadProgress.percent >= 100 ? 'Menjalankan installer...' : 'Mengunduh paket...'}</span>
-                          <span>
+                        <div className="flex items-center justify-between text-xs font-mono tnum">
+                          <span style={{ color: 'var(--w-text)' }}>
+                            {downloadProgress.percent >= 100
+                              ? 'Menjalankan installer...'
+                              : 'Mengunduh paket...'}
+                          </span>
+                          <span style={{ color: 'var(--w-accent)' }}>
                             {downloadProgress.percent}%
                             {downloadProgress.totalMb > 0
                               ? ` (${downloadProgress.currentMb} / ${downloadProgress.totalMb} MB)`
                               : ''}
                           </span>
                         </div>
-                        <div className="w-full h-1.5 bg-white/15 rounded-full overflow-hidden">
+                        <div
+                          className="w-full h-1.5 rounded-full overflow-hidden"
+                          style={{ background: 'var(--w-pill-bg)' }}
+                        >
                           <div
-                            className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 rounded-full transition-all duration-200"
-                            style={{ width: `${downloadProgress.percent}%` }}
+                            className="h-full rounded-full transition-all duration-150"
+                            style={{
+                              width: `${downloadProgress.percent}%`,
+                              background: 'var(--w-accent)',
+                            }}
                           />
                         </div>
                       </div>
@@ -777,25 +1461,93 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
                   </div>
                 )}
 
-                {updateStatus && (
-                  <div className="text-xs font-mono text-teal-300 bg-teal-500/10 border border-teal-500/20 p-2.5 rounded-lg">
+                {updateStatus && !updateError && (
+                  <div
+                    className="text-xs font-mono p-2.5 rounded-lg"
+                    style={{
+                      background: 'var(--w-bg)',
+                      border: '1px solid var(--w-border)',
+                      color: 'var(--w-text-secondary)',
+                    }}
+                  >
                     {updateStatus}
                   </div>
                 )}
 
                 {updateError && (
-                  <div className="text-xs font-mono text-rose-300 bg-rose-500/10 border border-rose-500/25 p-2.5 rounded-lg break-words">
+                  <div
+                    className="text-xs font-mono p-2.5 rounded-lg break-words"
+                    style={{
+                      background: 'var(--w-danger-bg)',
+                      border: '1px solid var(--w-danger-border)',
+                      color: 'var(--w-danger-text)',
+                    }}
+                  >
                     {updateError}
                   </div>
                 )}
               </div>
 
-              <div className="text-[11px] text-white/40 font-mono pt-2">
-                Pengecekan pembaruan otomatis berjalan saat startup, setiap 30 menit, dan saat jaringan tersambung kembali. Biner diverifikasi dengan Minisign SHA-256.
-              </div>
+              {/* STARTUP & MAINTENANCE GROUP */}
+              <SettingGroup label="Startup & Pemeliharaan">
+                <SettingRow
+                  title="Jalankan saat Login Windows"
+                  description="Wink otomatis aktif di latar belakang begitu komputer menyala."
+                  control={
+                    <ToggleSwitch
+                      checked={settings.autoStart}
+                      onChange={(v) => updateSetting('autoStart', v)}
+                      ariaLabel="Jalankan saat Login Windows"
+                    />
+                  }
+                />
+                <RowDivider />
+                <SettingRow
+                  title="Kembalikan ke Default"
+                  description="Atur ulang seluruh preferensi ke nilai bawaan pabrik."
+                  control={
+                    !confirmReset ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmReset(true)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 cursor-pointer active:scale-[0.97]"
+                        style={{
+                          background: 'var(--w-danger-bg)',
+                          color: 'var(--w-danger-text)',
+                          border: '1px solid var(--w-danger-border)',
+                        }}
+                      >
+                        Reset Default
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmReset(false)}
+                          className="px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                          style={{
+                            background: 'var(--w-pill-bg)',
+                            color: 'var(--w-text-secondary)',
+                          }}
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleResetDefaults}
+                          className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-red-600 hover:bg-red-500 transition-colors duration-150 cursor-pointer active:scale-[0.97]"
+                        >
+                          Ya, Reset
+                        </button>
+                      </div>
+                    )
+                  }
+                />
+              </SettingGroup>
             </div>
           )}
         </main>
+      </div>
     </div>
   );
 };

@@ -90,3 +90,101 @@ body {
   background: rgba(140, 140, 150, 0.3);
   border-radius: 9999px;
 }
+
+/* ============================================================================
+   Wink Settings Window — Native-Craft Scoped Design Tokens (Obsidian / Alabaster)
+   ============================================================================ */
+.wink-settings-dark {
+  --w-bg: #111214;
+  --w-sidebar: #16171a;
+  --w-surface: #1b1d21;
+  --w-surface-hover: #22252b;
+  --w-border: rgba(255, 255, 255, 0.085);
+  --w-border-strong: rgba(255, 255, 255, 0.16);
+  --w-divider: rgba(255, 255, 255, 0.065);
+  --w-text: #f4f5f7;
+  --w-text-secondary: #a1a7b3;
+  --w-text-tertiary: #767d8a;
+  --w-accent: #3b82f6;
+  --w-toggle-off: #2c3038;
+  --w-pill-bg: #252830;
+  --w-pill-active: #343844;
+  --w-stage-bg: #0a0b0d;
+  --w-stage-grid: rgba(255, 255, 255, 0.035);
+  --w-keycap-bg: #23262d;
+  --w-keycap-shadow: 0 1px 0 rgba(255, 255, 255, 0.08) inset, 0 2px 0 #0b0c0e;
+  --w-danger-bg: rgba(239, 68, 68, 0.12);
+  --w-danger-border: rgba(239, 68, 68, 0.28);
+  --w-danger-text: #f87171;
+  --w-ok: #34d399;
+}
+
+.wink-settings-light {
+  --w-bg: #f6f7f9;
+  --w-sidebar: #edeff3;
+  --w-surface: #ffffff;
+  --w-surface-hover: #f2f4f7;
+  --w-border: rgba(15, 23, 42, 0.09);
+  --w-border-strong: rgba(15, 23, 42, 0.18);
+  --w-divider: rgba(15, 23, 42, 0.07);
+  --w-text: #111318;
+  --w-text-secondary: #4b5262;
+  --w-text-tertiary: #667085;
+  --w-accent: #2563eb;
+  --w-toggle-off: #cbd2df;
+  --w-pill-bg: #e7eaf0;
+  --w-pill-active: #ffffff;
+  --w-stage-bg: #dfe4ec;
+  --w-stage-grid: rgba(15, 23, 42, 0.05);
+  --w-keycap-bg: #f8f9fb;
+  --w-keycap-shadow: 0 1px 0 #ffffff inset, 0 2px 0 #cfd5e1;
+  --w-danger-bg: rgba(220, 38, 38, 0.08);
+  --w-danger-border: rgba(220, 38, 38, 0.24);
+  --w-danger-text: #b91c1c;
+  --w-ok: #059669;
+}
+
+.wink-stage-grid {
+  background-image:
+    linear-gradient(to right, var(--w-stage-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--w-stage-grid) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.wink-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.wink-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.wink-scroll::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.26);
+  border-radius: 999px;
+}
+
+input[type="range"].wink-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--w-pill-bg);
+  outline: none;
+  cursor: pointer;
+}
+input[type="range"].wink-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.28);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+input[type="range"].wink-range::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+input[type="range"].wink-range::-webkit-slider-thumb:active {
+  transform: scale(0.96);
+}
