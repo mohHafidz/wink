@@ -36,7 +36,7 @@ static CURRENT_MONITOR_IDX: AtomicUsize = AtomicUsize::new(0);
 static FOREGROUND_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 static IS_FULLSCREEN_GAME: AtomicBool = AtomicBool::new(false);
 static LAST_MAXIMIZED_HWND: AtomicIsize = AtomicIsize::new(0);
-static CAPSULE_RECT: Mutex<(i32, i32, i32, i32)> = Mutex::new((235, 8, 130, 34));
+static CAPSULE_RECT: Mutex<(i32, i32, i32, i32)> = Mutex::new((315, 8, 130, 34));
 static SATELLITE_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 
 /// Checks if Windows detects an active full-screen DirectX/3D game (e.g. Valorant, CS2, etc.)
@@ -267,24 +267,66 @@ pub fn get_available_monitors(window: &WebviewWindow) -> Vec<MonitorDetails> {
     list
 }
 
+fn get_logical_window_width(window: &WebviewWindow) -> f64 {
+    if let (Ok(outer), Ok(scale)) = (window.outer_size(), window.scale_factor()) {
+        if scale > 0.0 && outer.width > 0 {
+            return outer.width as f64 / scale;
+        }
+    }
+    760.0
+}
+
+/// Centers the main Wink window dynamically at the horizontal midpoint of the target monitor,
+/// adapting to any monitor resolution, DPI scale factor, and actual window width.
 pub fn move_window_to_monitor(window: &WebviewWindow, monitor_index: usize) -> Result<(), String> {
     let monitors = window.available_monitors().map_err(|e| format!("{:?}", e))?;
     if let Some(target) = monitors.get(monitor_index) {
         let pos = target.position();
         let size = target.size();
-        let scale = target.scale_factor();
-        let win_width = (600.0 * scale) as i32;
+        let target_scale = target.scale_factor();
 
-        let x = pos.x + (size.width as i32 - win_width) / 2;
-        let y = pos.y; // At top of the target monitor
+        let logical_w = get_logical_window_width(window);
+        let expected_phys_w = (logical_w * target_scale).round() as i32;
+
+        let x = pos.x + (size.width as i32 - expected_phys_w) / 2;
+        let y = pos.y; // Flush with the top edge of the target monitor
 
         window
             .set_position(Position::Physical(PhysicalPosition { x, y }))
             .map_err(|e| format!("{:?}", e))?;
 
+        // Mixed-DPI precision pass: if Windows resized the window due to WM_DPICHANGED on the target
+        // monitor, re-center once more using the exact post-move physical outer width.
+        if let Ok(actual_outer) = window.outer_size() {
+            let actual_w = actual_outer.width as i32;
+            if actual_w > 0 && (actual_w - expected_phys_w).abs() > 1 {
+                let exact_x = pos.x + (size.width as i32 - actual_w) / 2;
+                let _ = window.set_position(Position::Physical(PhysicalPosition { x: exact_x, y }));
+            }
+        }
+
         CURRENT_MONITOR_IDX.store(monitor_index, Ordering::SeqCst);
     }
     Ok(())
+}
+
+/// Centers the main Wink window on the system's primary monitor (fallback to index 0).
+pub fn move_window_to_primary_monitor(window: &WebviewWindow) -> Result<(), String> {
+    let monitors = window.available_monitors().map_err(|e| format!("{:?}", e))?;
+    let primary_idx = if let Ok(Some(primary)) = window.primary_monitor() {
+        let p_pos = primary.position();
+        let p_size = primary.size();
+        monitors
+            .iter()
+            .position(|m| m.position() == p_pos && m.size() == p_size)
+            .unwrap_or(0)
+    } else {
+        monitors
+            .iter()
+            .position(|m| m.position().x == 0 && m.position().y == 0)
+            .unwrap_or(0)
+    };
+    move_window_to_monitor(window, primary_idx)
 }
 
 pub fn set_mode(mode: MonitorTargetMode, window: &WebviewWindow) -> Result<(), String> {
@@ -324,7 +366,8 @@ pub fn start_monitor_follower(app: tauri::AppHandle) {
     thread::spawn(move || {
         let mut was_inside_capsule = true;
         let mut zorder_tick = 0u32;
-        let mut cached_monitors: Vec<(i32, i32, i32, i32)> = Vec::new();
+        // (x, y, width, height, scale_milli)
+        let mut cached_monitors: Vec<(i32, i32, i32, i32, i32)> = Vec::new();
 
         loop {
             thread::sleep(Duration::from_millis(50));
@@ -370,7 +413,7 @@ pub fn start_monitor_follower(app: tauri::AppHandle) {
                     }
                 }
 
-                // Check if foreground app is maximized
+                // Check if foreground app is maximized / fullscreen / split-screen snapped
                 let our_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
                 is_foreground_window_maximized(our_hwnd);
 
@@ -379,26 +422,53 @@ pub fn start_monitor_follower(app: tauri::AppHandle) {
                     lock.clone()
                 };
 
-                if mode != MonitorTargetMode::Auto {
-                    continue;
-                }
-
-                // Refresh monitor cache only once every 3 seconds (60 ticks) instead of 20 FPS
+                // Refresh monitor topology every 3 seconds (60 ticks) to detect resolution, DPI,
+                // or monitor connect/disconnect changes and auto re-center the window!
                 if zorder_tick % 60 == 0 || cached_monitors.is_empty() {
                     if let Ok(monitors) = window.available_monitors() {
-                        cached_monitors = monitors
+                        let next_monitors: Vec<(i32, i32, i32, i32, i32)> = monitors
                             .into_iter()
                             .map(|m| {
                                 let pos = m.position();
                                 let size = m.size();
-                                (pos.x, pos.y, size.width as i32, size.height as i32)
+                                let scale_milli = (m.scale_factor() * 1000.0).round() as i32;
+                                (pos.x, pos.y, size.width as i32, size.height as i32, scale_milli)
                             })
                             .collect();
+
+                        let topology_changed = !cached_monitors.is_empty() && next_monitors != cached_monitors;
+                        cached_monitors = next_monitors;
+
+                        let active_idx = match mode {
+                            MonitorTargetMode::Fixed(idx) => idx.min(cached_monitors.len().saturating_sub(1)),
+                            MonitorTargetMode::Auto => {
+                                CURRENT_MONITOR_IDX.load(Ordering::SeqCst).min(cached_monitors.len().saturating_sub(1))
+                            }
+                        };
+
+                        // Re-center if monitor resolution/DPI changed OR if window drifted > 2px off-center
+                        let mut drifted = false;
+                        if let Some(&(mx, my, mw, _, _)) = cached_monitors.get(active_idx) {
+                            if let (Ok(win_pos), Ok(win_size)) = (window.outer_position(), window.outer_size()) {
+                                let expected_x = mx + (mw - win_size.width as i32) / 2;
+                                if (win_pos.x - expected_x).abs() > 2 || (win_pos.y - my).abs() > 2 {
+                                    drifted = true;
+                                }
+                            }
+                        }
+
+                        if topology_changed || drifted {
+                            let _ = move_window_to_monitor(&window, active_idx);
+                        }
                     }
                 }
 
+                if mode != MonitorTargetMode::Auto {
+                    continue;
+                }
+
                 if has_cursor && !cached_monitors.is_empty() {
-                    let target_idx = cached_monitors.iter().position(|&(mx, my, mw, mh)| {
+                    let target_idx = cached_monitors.iter().position(|&(mx, my, mw, mh, _)| {
                         pt.x >= mx && pt.x < (mx + mw) && pt.y >= my && pt.y < (my + mh)
                     });
 

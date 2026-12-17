@@ -163,7 +163,7 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
   const [recordedKeys, setRecordedKeys] = useState<string[]>([]);
 
   // Updater state
-  const [appVersion, setAppVersion] = useState<string>('1.4.0');
+  const [appVersion, setAppVersion] = useState<string>('1.4.1');
   const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);

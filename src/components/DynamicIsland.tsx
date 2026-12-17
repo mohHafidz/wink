@@ -211,8 +211,9 @@ export const DynamicIsland: React.FC = () => {
   useEffect(() => {
     if (!isTauriEnv) return;
     if (palette.length > 0 && (state === 'pure-idle' || state === 'ambient-active')) {
+      const canvasWidth = window.innerWidth || 760;
       const cw = state === 'ambient-active' ? 204 : 130;
-      const sx = Math.round(760 / 2 + cw / 2 + 8);
+      const sx = Math.round(canvasWidth / 2 + cw / 2 + 8);
       const sy = settings.verticalOffset;
       const sw = isPaletteHovered ? Math.max(76, palette.length * 26 + 48) : 34;
       const sh = 34;
@@ -696,8 +697,9 @@ export const DynamicIsland: React.FC = () => {
       }
     }
 
-    // Window canvas is 760px wide, centered horizontally
-    const left = Math.round((760 - w) / 2);
+    // Dynamically center relative to actual window canvas width
+    const canvasWidth = window.innerWidth || 760;
+    const left = Math.round((canvasWidth - w) / 2);
     if (isTauriEnv) {
       try {
         invoke('update_capsule_bounds', { x: left, y: top, width: w, height: h });

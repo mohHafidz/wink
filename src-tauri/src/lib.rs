@@ -189,9 +189,9 @@ pub fn run() {
             clipboard::init_clipboard_listener();
             volume::start_volume_listener();
 
-            // Initial positioning on primary screen or active screen
+            // Initial positioning on primary screen (dynamically centered for any resolution/DPI)
             if let Some(window) = app.get_webview_window("main") {
-                let _ = monitor::move_window_to_monitor(&window, 0);
+                let _ = monitor::move_window_to_primary_monitor(&window);
                 if let Ok(hwnd) = window.hwnd() {
                     monitor::enforce_window_topmost(hwnd);
                 }
