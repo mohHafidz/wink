@@ -257,9 +257,14 @@ export const DynamicIsland: React.FC = () => {
   // Auto-Updater State
   const [updateObj, setUpdateObj] = useState<Update | null>(null);
   const updateObjRef = useRef<Update | null>(null);
+  const updateStageRef = useRef<'idle' | 'downloading' | 'ready' | 'installing'>('idle');
+  const lastNotifiedVersionRef = useRef<string | null>(null);
+  const isCheckingUpdateRef = useRef<boolean>(false);
   const isPlayingRef = useRef<boolean>(isPlaying);
   const [updateMeta, setUpdateMeta] = useState<{ version: string; body?: string } | null>(null);
   const [hasPendingUpdate, setHasPendingUpdate] = useState<boolean>(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [isInstallingUpdate, setIsInstallingUpdate] = useState<boolean>(false);
   const [downloadProgress, setDownloadProgress] = useState<{ percent: number; currentMb: number; totalMb: number }>({
     percent: 0,
     currentMb: 0,
@@ -352,29 +357,44 @@ export const DynamicIsland: React.FC = () => {
     };
   }, []);
 
-  // Listen for manual trigger from Settings window & Check updates on startup (runs once on mount)
+  // Auto-Updater: startup check, 30-min periodic check, reconnect check, & Settings sync
   useEffect(() => {
     if (!isTauriEnv) return;
     let isMounted = true;
     let unlistenSim: (() => void) | null = null;
+    let onlineRetryTimer: number | null = null;
 
     const showUpdateToast = (meta: { version: string; body?: string }, autoDismiss = true) => {
       if (!isMounted) return;
       setUpdateMeta(meta);
+      setUpdateError(null);
       setHasPendingUpdate(true);
+      lastNotifiedVersionRef.current = meta.version;
       setState('update-alert');
       if (updateToastTimerRef.current) clearTimeout(updateToastTimerRef.current);
       if (autoDismiss) {
         updateToastTimerRef.current = window.setTimeout(() => {
           if (!isMounted) return;
           setState((prev) =>
-            prev === 'update-alert' ? (isPlayingRef.current ? 'ambient-active' : 'pure-idle') : prev
+            prev === 'update-alert'
+              ? (isForegroundMaxRef.current || isGameFullscreenRef.current
+                  ? 'stealth-micro'
+                  : (isPlayingRef.current ? 'ambient-active' : 'pure-idle'))
+              : prev
           );
         }, 6000);
       }
     };
 
-    const fetchUpdateHandle = async (fallbackMeta?: { version?: string; body?: string }) => {
+    const fetchUpdateHandle = async (options?: {
+      forceShowToast?: boolean;
+      fallbackMeta?: { version?: string; body?: string };
+    }) => {
+      // Jangan pernah timpa atau tutup handle saat proses unduh/pasang sedang berjalan atau sudah siap
+      if (updateStageRef.current !== 'idle' || isCheckingUpdateRef.current) {
+        return;
+      }
+      isCheckingUpdateRef.current = true;
       try {
         const update = await check();
         if (!isMounted) {
@@ -382,31 +402,45 @@ export const DynamicIsland: React.FC = () => {
           return;
         }
         if (update) {
+          const alreadyNotified = lastNotifiedVersionRef.current === update.version;
           setActiveUpdate(update);
-          showUpdateToast({
+          const meta = {
             version: update.version,
-            body: update.body || fallbackMeta?.body || 'Pembaruan versi terbaru Wink',
-          });
-        } else if (fallbackMeta?.version && updateObjRef.current) {
+            body: update.body || options?.fallbackMeta?.body || 'Pembaruan versi terbaru Wink',
+          };
+          setUpdateMeta(meta);
+          setHasPendingUpdate(true);
+
+          if (options?.forceShowToast || !alreadyNotified) {
+            showUpdateToast(meta);
+          }
+        } else if (options?.forceShowToast && options.fallbackMeta?.version && updateObjRef.current) {
           showUpdateToast({
-            version: fallbackMeta.version,
-            body: fallbackMeta.body || 'Pembaruan versi terbaru Wink',
+            version: options.fallbackMeta.version,
+            body: options.fallbackMeta.body || 'Pembaruan versi terbaru Wink',
           });
         }
       } catch {
-        // Silent in local/offline environment
+        // Silent in offline/transient network environment; will retry on online event or next interval
+      } finally {
+        isCheckingUpdateRef.current = false;
       }
     };
 
-    listen<{ version?: string; body?: string }>('wink-trigger-update-alert', (event) => {
+    listen<{ version?: string; body?: string; silentBadgeOnly?: boolean }>('wink-trigger-update-alert', (event) => {
+      if (updateStageRef.current !== 'idle') return;
+      const forceToast = !event.payload?.silentBadgeOnly;
       if (updateObjRef.current && event.payload?.version === updateObjRef.current.version) {
-        showUpdateToast({
-          version: updateObjRef.current.version,
-          body: updateObjRef.current.body || event.payload?.body || 'Pembaruan versi terbaru Wink',
-        });
+        if (forceToast) {
+          showUpdateToast({
+            version: updateObjRef.current.version,
+            body: updateObjRef.current.body || event.payload?.body || 'Pembaruan versi terbaru Wink',
+          });
+        } else {
+          setHasPendingUpdate(true);
+        }
       } else {
-        // Ambil handle Update asli di jendela utama agar download/install selalu valid
-        fetchUpdateHandle(event.payload);
+        fetchUpdateHandle({ forceShowToast: forceToast, fallbackMeta: event.payload });
       }
     }).then((un) => {
       if (isMounted) {
@@ -416,15 +450,40 @@ export const DynamicIsland: React.FC = () => {
       }
     }).catch(() => {});
 
-    // Check GitHub Releases once, 5 seconds after startup
+    // 1. Cek 5 detik setelah startup
     const startupTimer = window.setTimeout(() => {
       fetchUpdateHandle();
     }, 5000);
 
+    // 2. Cek ulang 35 detik setelah startup jika laptop baru boot & Wi-Fi telat tersambung
+    const bootRetryTimer = window.setTimeout(() => {
+      if (!updateObjRef.current) {
+        fetchUpdateHandle();
+      }
+    }, 35000);
+
+    // 3. Cek berkala setiap 30 menit di background
+    const periodicTimer = window.setInterval(() => {
+      fetchUpdateHandle();
+    }, 30 * 60 * 1000);
+
+    // 4. Cek otomatis saat koneksi internet/Wi-Fi kembali online (habis sleep / baru connect)
+    const handleOnline = () => {
+      if (onlineRetryTimer) clearTimeout(onlineRetryTimer);
+      onlineRetryTimer = window.setTimeout(() => {
+        fetchUpdateHandle();
+      }, 3000);
+    };
+    window.addEventListener('online', handleOnline);
+
     return () => {
       isMounted = false;
       clearTimeout(startupTimer);
+      clearTimeout(bootRetryTimer);
+      clearInterval(periodicTimer);
+      if (onlineRetryTimer) clearTimeout(onlineRetryTimer);
       if (updateToastTimerRef.current) clearTimeout(updateToastTimerRef.current);
+      window.removeEventListener('online', handleOnline);
       if (unlistenSim) unlistenSim();
       if (updateObjRef.current) {
         updateObjRef.current.close().catch(() => {});
@@ -434,14 +493,17 @@ export const DynamicIsland: React.FC = () => {
   }, []);
 
   const startDownload = async () => {
+    if (updateStageRef.current === 'downloading' || updateStageRef.current === 'installing') return;
     if (updateToastTimerRef.current) clearTimeout(updateToastTimerRef.current);
+    setUpdateError(null);
     setDownloadProgress({ percent: 0, currentMb: 0, totalMb: 0 });
+    updateStageRef.current = 'downloading';
     setState('update-downloading');
 
     let activeUpdate = updateObjRef.current || updateObj;
 
     if (!activeUpdate && isTauriEnv) {
-      // Fallback: coba ambil ulang handle Update asli dari server jika belum tersedia
+      // Fallback: ambil ulang handle Update asli dari server jika belum tersedia
       try {
         const fresh = await check();
         if (fresh) {
@@ -454,11 +516,11 @@ export const DynamicIsland: React.FC = () => {
     }
 
     if (!activeUpdate) {
+      updateStageRef.current = 'idle';
       if (isTauriEnv) {
-        // Di environment aplikasi desktop asli, jangan pernah jalankan simulasi palsu
-        console.error('Update handle tidak tersedia untuk diunduh.');
+        setUpdateError('Gagal mengambil data rilis dari GitHub.');
         setHasPendingUpdate(true);
-        setState(isPlayingRef.current ? 'ambient-active' : 'pure-idle');
+        setState('update-alert');
         return;
       }
 
@@ -470,6 +532,7 @@ export const DynamicIsland: React.FC = () => {
           p = 100;
           clearInterval(interval);
           setDownloadProgress({ percent: 100, currentMb: 24.8, totalMb: 24.8 });
+          updateStageRef.current = 'ready';
           setTimeout(() => setState('update-ready'), 350);
         } else {
           setDownloadProgress({
@@ -490,38 +553,56 @@ export const DynamicIsland: React.FC = () => {
           total = event.data.contentLength || 0;
         } else if (event.event === 'Progress') {
           downloaded += event.data.chunkLength;
-          const pct = total > 0 ? Math.round((downloaded / total) * 100) : 50;
+          const pct = total > 0 ? Math.min(99, Math.round((downloaded / total) * 100)) : 50;
           setDownloadProgress({
             percent: pct,
             currentMb: parseFloat((downloaded / (1024 * 1024)).toFixed(1)),
             totalMb: parseFloat((total / (1024 * 1024)).toFixed(1)),
           });
         } else if (event.event === 'Finished') {
-          setState('update-ready');
+          // Hanya perbarui UI ke 100%; tunggu Promise download() selesai agar this.downloadedBytes terisi penuh!
+          setDownloadProgress((prev) => ({ ...prev, percent: 100 }));
         }
       });
+      // Aman masuk update-ready: downloadedBytes kini 100% tersimpan di resource table Rust
+      updateStageRef.current = 'ready';
       setState('update-ready');
     } catch (e) {
       console.error('Download update error:', e);
+      updateStageRef.current = 'idle';
+      const msg = e instanceof Error ? e.message : String(e);
+      setUpdateError(`Unduhan gagal: ${msg.slice(0, 60)}`);
       setHasPendingUpdate(true);
-      setState(isPlayingRef.current ? 'ambient-active' : 'pure-idle');
+      setState('update-alert');
     }
   };
 
   const applyUpdateAndRestart = async () => {
+    if (updateStageRef.current === 'installing') return;
     const activeUpdate = updateObjRef.current || updateObj;
     if (activeUpdate) {
+      updateStageRef.current = 'installing';
+      setIsInstallingUpdate(true);
       try {
         await activeUpdate.install({ restartAfterInstall: true });
       } catch (err) {
         console.error('Install error:', err);
+        updateStageRef.current = 'idle';
+        setIsInstallingUpdate(false);
+        const msg = err instanceof Error ? err.message : String(err);
+        setUpdateError(`Gagal memasang: ${msg.slice(0, 60)}`);
         setHasPendingUpdate(true);
-        setState(isPlayingRef.current ? 'ambient-active' : 'pure-idle');
+        setState('update-alert');
       }
     } else if (!isTauriEnv) {
       // Simulation (browser preview only): reset back to ambient
+      updateStageRef.current = 'idle';
       setState(isPlayingRef.current ? 'ambient-active' : 'pure-idle');
       setHasPendingUpdate(false);
+    } else {
+      updateStageRef.current = 'idle';
+      setUpdateError('Berkas installer tidak ditemukan. Coba unduh ulang.');
+      setState('update-alert');
     }
   };
 
@@ -1828,8 +1909,13 @@ export const DynamicIsland: React.FC = () => {
                     Baru
                   </span>
                 </div>
-                <span className="text-[10px] text-zinc-400 truncate max-w-[150px]">
-                  {updateMeta?.body || 'Sinkronisasi GSMTC & Spring Fisika'}
+                <span
+                  className={`text-[10px] truncate max-w-[165px] ${
+                    updateError ? 'text-rose-400 font-medium' : 'text-zinc-400'
+                  }`}
+                  title={updateError || updateMeta?.body}
+                >
+                  {updateError || updateMeta?.body || 'Pembaruan versi terbaru Wink'}
                 </span>
               </div>
             </div>
@@ -1843,7 +1929,7 @@ export const DynamicIsland: React.FC = () => {
                 className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-black font-semibold text-xs transition active:scale-95 flex items-center gap-1 shadow-sm"
               >
                 <Download className="w-3.5 h-3.5 text-black" />
-                <span>Perbarui</span>
+                <span>{updateError ? 'Coba Lagi' : 'Perbarui'}</span>
               </button>
               <button
                 onClick={(e) => {
@@ -1898,10 +1984,11 @@ export const DynamicIsland: React.FC = () => {
                 e.stopPropagation();
                 applyUpdateAndRestart();
               }}
-              className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-black font-semibold text-xs transition active:scale-95 flex items-center gap-1 shadow-sm shrink-0"
+              disabled={isInstallingUpdate}
+              className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-black font-semibold text-xs transition active:scale-95 flex items-center gap-1 shadow-sm shrink-0 disabled:opacity-70"
             >
-              <RotateCw className="w-3.5 h-3.5" />
-              <span>Restart</span>
+              <RotateCw className={`w-3.5 h-3.5 ${isInstallingUpdate ? 'animate-spin' : ''}`} />
+              <span>{isInstallingUpdate ? 'Memasang...' : 'Restart'}</span>
             </button>
           </div>
         )}

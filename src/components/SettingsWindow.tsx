@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Sun,
   Moon,
@@ -9,11 +9,12 @@ import {
   Check,
   RotateCw,
   Pipette,
+  Download,
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getVersion } from '@tauri-apps/api/app';
 import { emit } from '@tauri-apps/api/event';
-import { check } from '@tauri-apps/plugin-updater';
+import { check, Update } from '@tauri-apps/plugin-updater';
 import { AppSettings, DEFAULT_SETTINGS } from '../types';
 import { getStoredSettings, fetchStoredSettings, saveStoredSettings } from '../settingsStore';
 
@@ -38,34 +39,114 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
   const [isSavedNotice, setIsSavedNotice] = useState<boolean>(false);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState<string>('1.3.4');
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<{ version: string; body: string } | null>(null);
+  const availableUpdateRef = useRef<Update | null>(null);
+  const [isInstallingUpdate, setIsInstallingUpdate] = useState<boolean>(false);
+  const [downloadProgress, setDownloadProgress] = useState<{ percent: number; currentMb: number; totalMb: number }>({
+    percent: 0,
+    currentMb: 0,
+    totalMb: 0,
+  });
+  const [appVersion, setAppVersion] = useState<string>('1.3.5');
   const [isRecordingShortcut, setIsRecordingShortcut] = useState<boolean>(false);
   const [recordedKeys, setRecordedKeys] = useState<string[]>([]);
 
   const handleCheckUpdate = async () => {
+    if (isCheckingUpdate || isInstallingUpdate) return;
     setIsCheckingUpdate(true);
-    setUpdateStatus('Memeriksa server GitHub...');
+    setUpdateError(null);
+    setUpdateStatus('Memeriksa rilis terbaru di GitHub...');
     try {
       const update = await check();
+      if (availableUpdateRef.current && availableUpdateRef.current !== update) {
+        await availableUpdateRef.current.close().catch(() => {});
+        availableUpdateRef.current = null;
+      }
+
       if (update) {
         const version = update.version;
         const body = update.body || 'Pembaruan resmi Wink';
-        // Tutup resource Update di jendela Settings agar tidak bocor; jendela utama akan mengambil handle sendiri
-        await update.close().catch(() => {});
-        setUpdateStatus(`Versi v${version} tersedia untuk dipasang!`);
+        // Simpan handle Update asli langsung di jendela Pengaturan agar dapat langsung diunduh & dipasang
+        availableUpdateRef.current = update;
+        setAvailableUpdate({ version, body });
+        setUpdateStatus(`Pembaruan v${version} tersedia dan siap dipasang.`);
+        // Sinkronkan badge update di kapsul utama tanpa harus mengganggu fokus jendela Pengaturan
         emit('wink-trigger-update-alert', {
           version,
           body,
+          silentBadgeOnly: true,
         });
       } else {
+        setAvailableUpdate(null);
         setUpdateStatus(`Aplikasi Anda sudah menggunakan versi terbaru (v${appVersion}).`);
       }
-    } catch {
-      setUpdateStatus('Tidak dapat terhubung ke server update saat ini.');
+    } catch (err) {
+      setAvailableUpdate(null);
+      setUpdateStatus(null);
+      const detail = err instanceof Error ? err.message : String(err);
+      setUpdateError(`Gagal memeriksa pembaruan: ${detail}`);
     } finally {
       setIsCheckingUpdate(false);
     }
   };
+
+  const handleInstallUpdateFromSettings = async () => {
+    if (isInstallingUpdate) return;
+    setUpdateError(null);
+    setIsInstallingUpdate(true);
+    setDownloadProgress({ percent: 0, currentMb: 0, totalMb: 0 });
+    setUpdateStatus('Mengunduh dan memverifikasi paket pembaruan...');
+
+    try {
+      let targetUpdate = availableUpdateRef.current;
+      if (!targetUpdate) {
+        targetUpdate = await check();
+        availableUpdateRef.current = targetUpdate;
+      }
+      if (!targetUpdate) {
+        setUpdateError('Pembaruan tidak lagi tersedia di server.');
+        setIsInstallingUpdate(false);
+        return;
+      }
+
+      let downloaded = 0;
+      let total = 0;
+      await targetUpdate.downloadAndInstall(
+        (event) => {
+          if (event.event === 'Started') {
+            total = event.data.contentLength || 0;
+          } else if (event.event === 'Progress') {
+            downloaded += event.data.chunkLength;
+            const pct = total > 0 ? Math.min(99, Math.round((downloaded / total) * 100)) : 50;
+            setDownloadProgress({
+              percent: pct,
+              currentMb: parseFloat((downloaded / (1024 * 1024)).toFixed(1)),
+              totalMb: parseFloat((total / (1024 * 1024)).toFixed(1)),
+            });
+          } else if (event.event === 'Finished') {
+            setDownloadProgress((prev) => ({ ...prev, percent: 100 }));
+            setUpdateStatus('Verifikasi selesai. Meluncurkan installer & memulai ulang Wink...');
+          }
+        },
+        { restartAfterInstall: true }
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      setUpdateError(`Gagal mengunduh/memasang pembaruan: ${detail}`);
+      setUpdateStatus(null);
+      setIsInstallingUpdate(false);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (availableUpdateRef.current) {
+        availableUpdateRef.current.close().catch(() => {});
+        availableUpdateRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     // Ambil versi aplikasi secara dinamis dari binary Tauri
@@ -640,7 +721,7 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
 
                   <button
                     onClick={handleCheckUpdate}
-                    disabled={isCheckingUpdate}
+                    disabled={isCheckingUpdate || isInstallingUpdate}
                     className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-white font-medium text-xs transition flex items-center gap-1.5 active:scale-95 disabled:opacity-50"
                   >
                     <RotateCw className={`w-3.5 h-3.5 ${isCheckingUpdate ? 'animate-spin' : ''}`} />
@@ -648,15 +729,69 @@ export const SettingsWindow: React.FC<SettingsProps> = ({ onClose }) => {
                   </button>
                 </div>
 
+                {availableUpdate && (
+                  <div className="bg-cyan-500/10 border border-cyan-500/25 rounded-lg p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-cyan-200 flex items-center gap-1.5">
+                          <span>Wink v{availableUpdate.version} Tersedia</span>
+                        </div>
+                        <div className="text-[11px] text-white/65 truncate mt-0.5">
+                          {availableUpdate.body}
+                        </div>
+                      </div>
+
+                      <button
+                        onClick={handleInstallUpdateFromSettings}
+                        disabled={isInstallingUpdate}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-black font-semibold text-xs transition flex items-center gap-1.5 active:scale-95 shrink-0 disabled:opacity-60"
+                      >
+                        {isInstallingUpdate ? (
+                          <RotateCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isInstallingUpdate ? 'Memasang...' : 'Unduh & Pasang'}</span>
+                      </button>
+                    </div>
+
+                    {isInstallingUpdate && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-mono text-cyan-300">
+                          <span>{downloadProgress.percent >= 100 ? 'Menjalankan installer...' : 'Mengunduh paket...'}</span>
+                          <span>
+                            {downloadProgress.percent}%
+                            {downloadProgress.totalMb > 0
+                              ? ` (${downloadProgress.currentMb} / ${downloadProgress.totalMb} MB)`
+                              : ''}
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 bg-white/15 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 rounded-full transition-all duration-200"
+                            style={{ width: `${downloadProgress.percent}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {updateStatus && (
                   <div className="text-xs font-mono text-teal-300 bg-teal-500/10 border border-teal-500/20 p-2.5 rounded-lg">
                     {updateStatus}
                   </div>
                 )}
+
+                {updateError && (
+                  <div className="text-xs font-mono text-rose-300 bg-rose-500/10 border border-rose-500/25 p-2.5 rounded-lg break-words">
+                    {updateError}
+                  </div>
+                )}
               </div>
 
               <div className="text-[11px] text-white/40 font-mono pt-2">
-                Pembaruan biner diverifikasi otomatis menggunakan tanda tangan kriptografi Minisign SHA-256.
+                Pengecekan pembaruan otomatis berjalan saat startup, setiap 30 menit, dan saat jaringan tersambung kembali. Biner diverifikasi dengan Minisign SHA-256.
               </div>
             </div>
           )}
